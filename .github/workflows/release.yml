@@ -8,14 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       phase:
-        description: "Stage via OIDC, finalize after npm approval, or bootstrap initial 0.1.0 with NPM_TOKEN"
+        description: "Stage npm packages via OIDC or finalize after npm approval"
         type: choice
         required: true
         default: stage
         options:
           - stage
           - finalize
-          - bootstrap
       packages:
         description: "Optional comma-separated package directories (e.g. puddle); leave blank for all pending"
         required: false
@@ -146,13 +145,13 @@ jobs:
               if (previous?.version === version) continue;
             } else if (!requestedRaw) {
               const existingTagSha = getRemoteTagSha(tag);
-              if ((phase === "stage" || phase === "bootstrap") && (await isPublishedOnNpm(name, version))) {
+              if (phase === "stage" && (await isPublishedOnNpm(name, version))) {
                 continue;
               }
               if (phase === "finalize" && existingTagSha !== headSha) continue;
             }
 
-            if (phase === "stage" || phase === "bootstrap") {
+            if (phase === "stage") {
               const changelogPath = `packages/${dir}/CHANGELOG.md`;
               if (!existsSync(changelogPath)) {
                 throw new Error(`Missing ${changelogPath} for ${tag}.`);
@@ -169,7 +168,7 @@ jobs:
                 throw new Error(`Tag ${tag} already points to ${existingTagSha}, expected ${headSha}.`);
               }
             } else if (phase === "finalize") {
-              throw new Error(`Tag ${tag} does not exist. Stage or bootstrap before finalizing.`);
+              throw new Error(`Tag ${tag} does not exist. Stage before finalizing.`);
             }
 
             if (phase === "finalize") {
@@ -206,9 +205,9 @@ jobs:
 
   npm:
     needs: validate
-    name: ${{ needs.validate.outputs.phase == 'bootstrap' && 'Bootstrap npm packages' || 'Stage npm packages' }}
+    name: Stage npm packages
     environment: npm-publish
-    if: needs.validate.outputs.phase == 'stage' || needs.validate.outputs.phase == 'bootstrap'
+    if: needs.validate.outputs.phase == 'stage'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -235,33 +234,16 @@ jobs:
         run: pnpm check:packages
       - name: Pack and stage packages
         env:
-          RELEASE_PHASE: ${{ needs.validate.outputs.phase }}
           TARGETS_JSON: ${{ needs.validate.outputs.targets }}
-          NODE_AUTH_TOKEN: ${{ needs.validate.outputs.phase == 'bootstrap' && secrets.NPM_TOKEN || '' }}
         run: |
           node --input-type=module - <<'EOF'
           import { execFileSync } from "node:child_process";
-          import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+          import { mkdirSync, readdirSync } from "node:fs";
           import { join } from "node:path";
 
-          const phase = process.env.RELEASE_PHASE;
           const targets = JSON.parse(process.env.TARGETS_JSON);
           const tarballRoot = join(process.env.RUNNER_TEMP, "puddle-tarballs");
           mkdirSync(tarballRoot, { recursive: true });
-
-          const publishEnv = { ...process.env };
-          if (phase === "bootstrap") {
-            if (!process.env.NODE_AUTH_TOKEN) {
-              throw new Error("Bootstrap phase requires secrets.NPM_TOKEN in the npm-publish environment.");
-            }
-            const npmrcPath = join(process.env.RUNNER_TEMP, "bootstrap.npmrc");
-            writeFileSync(npmrcPath, "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n", {
-              mode: 0o600,
-            });
-            publishEnv.NPM_CONFIG_USERCONFIG = npmrcPath;
-          } else {
-            delete publishEnv.NODE_AUTH_TOKEN;
-          }
 
           for (const target of targets) {
             const pkgDir = join("packages", target.dir);
@@ -286,15 +268,11 @@ jobs:
               throw new Error(`${target.tag}: packed package.json still contains workspace: protocol.`);
             }
 
-            if (phase === "bootstrap") {
-              console.log(`Staging ${target.tag} via bootstrap NPM_TOKEN...`);
-            } else {
-              console.log(`Staging ${target.tag} via OIDC Trusted Publishing...`);
-            }
+            console.log(`Staging ${target.tag} via OIDC Trusted Publishing...`);
             execFileSync(
               "pnpm",
               ["dlx", "npm@11.15.0", "stage", "publish", tarball, "--access", "public"],
-              { stdio: "inherit", env: publishEnv },
+              { stdio: "inherit" },
             );
           }
           EOF
