@@ -166,7 +166,7 @@ Each sequential `run(sql, params)` or `exec(sql)` commits one snapshot upload. U
 Puddle is a thin wrapper over SQLite in Node and Bun that coordinates reading from and saving back to a SQLite file in your bucket. Using the native compare-and-swap primitives of S3 and GCS, it prevents concurrent writes from overwriting each other and replays the transaction against the latest file if two writers collide.
 
 ```text
-Boot   ──► GET key ──► open in-memory SQLite DB
+Boot   ──► GET key ──► open local SQLite DB
 
 Read   ──► within maxStalenessMs?
              ├─ yes ──► query local snapshot (0 network calls)
@@ -180,11 +180,11 @@ Write  ──► run on staging DB ──► serialize ──► conditional PUT
 
 ## Tradeoffs
 
-Puddle scales horizontally across keys (thousands of small, isolated databases) rather than vertically inside one key. Because each client holds its database in memory and uploads the full file on commit, each individual database file works best when it stays small and has low write concurrency.
+Puddle scales horizontally across keys (thousands of small, isolated databases) rather than vertically inside one key. Because each commit uploads the full file, each individual database file works best when it stays small and has low write concurrency.
 
 Writes are always serialized by the bucket, whether you run one instance or many. Read freshness is tunable depending on your workload:
 
-- **Single client:** Reads stay local in memory with zero network calls and full consistency.
+- **Single client:** Reads stay local with zero network calls and full consistency.
 - **Multiple clients with bounded staleness or SWR:** Reads stay fast and local across replicas or during rolling deployments, while refreshes keep each instance within your freshness window.
 - **Multiple clients with fresh reads:** Set `maxStalenessMs: 0` to check the bucket before every read, trading an extra `HEAD` request for cross-replica read-after-write consistency.
 
