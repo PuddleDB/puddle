@@ -38,6 +38,13 @@ export type PuddleEvent =
       changed: boolean;
       durationMs: number;
     }
+  | {
+      type: "sizeWarning";
+      byteLength: number;
+      maxDatabaseBytes: number;
+      /** Actual snapshot size as a percentage of the configured limit. */
+      percent: number;
+    }
   | { type: "conflict"; attempt: number; etag: string | null }
   | { type: "error"; operation: "refresh" | "write" | "close"; error: unknown };
 
@@ -84,8 +91,18 @@ export type PuddleOptions = (
   retryBaseDelayMs?: number;
   /** Combine write callbacks queued behind an in-flight upload into a single S3 PUT. Defaults to `true`. */
   groupCommit?: boolean;
-  /** Maximum allowed SQLite snapshot size in bytes for both downloads and uploads. Defaults to 64 MiB. */
+  /**
+   * Maximum SQLite snapshot size in bytes for downloads and uploads. Defaults to 64 MiB.
+   * Use a positive safe integer for a finite limit. Use `Infinity` to disable the limit and warnings.
+   */
   maxDatabaseBytes?: number;
+  /**
+   * Warn once per client when a snapshot reaches this percentage of a finite limit.
+   * Defaults to `80`. Use a number between 0 and 100 (exclusive) or `false` to disable warnings.
+   */
+  sizeWarningPercent?: number | false;
+  /** Log size warnings to the console. Defaults to `true`. The event is independent of logging. */
+  logSizeWarnings?: boolean;
   /**
    * Probe conditional-write (`If-Match` / `If-None-Match`) enforcement during `open` using a
    * temporary sibling object key. Requires delete permission on the probe key. Defaults to `false`.
@@ -96,7 +113,7 @@ export type PuddleOptions = (
    * Use this for per-connection settings such as `PRAGMA foreign_keys = ON`.
    */
   initConnection?: (conn: LocalSqliteConnection) => void;
-  /** Optional observer for commits, refreshes, conflicts, and errors. Observer errors are ignored. */
+  /** Optional observer for commits, refreshes, size warnings, conflicts, and errors. Observer errors are ignored. */
   onEvent?: (event: PuddleEvent) => void;
   /** Injectable clock for deterministic testing. Defaults to `Date.now`. */
   now?: () => number;
@@ -203,6 +220,8 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     retryBaseDelayMs = 25,
     groupCommit = true,
     maxDatabaseBytes = 64 * 1024 * 1024,
+    sizeWarningPercent = 80,
+    logSizeWarnings = true,
   } = options;
   if (!key?.trim()) throw new ConfigurationError("An object key is required");
   if ([options.store, options.s3, options.gcs].filter(Boolean).length !== 1) {
@@ -214,12 +233,22 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     maxRetries < 0 ||
     !Number.isFinite(retryBaseDelayMs) ||
     retryBaseDelayMs < 0 ||
-    !Number.isSafeInteger(maxDatabaseBytes) ||
-    maxDatabaseBytes <= 0 ||
+    (maxDatabaseBytes !== Infinity &&
+      (!Number.isSafeInteger(maxDatabaseBytes) || maxDatabaseBytes <= 0)) ||
     (readMode !== "revalidate" && readMode !== "swr")
   ) {
     throw new ConfigurationError("Invalid Puddle limits or read mode");
   }
+  if (
+    sizeWarningPercent !== false &&
+    (!Number.isFinite(sizeWarningPercent) || sizeWarningPercent <= 0 || sizeWarningPercent >= 100)
+  ) {
+    throw new ConfigurationError("sizeWarningPercent must be false or a number between 0 and 100");
+  }
+  const sizeWarningBytes =
+    sizeWarningPercent === false || maxDatabaseBytes === Infinity
+      ? Infinity
+      : (maxDatabaseBytes * sizeWarningPercent) / 100;
   const parent = diskParent(options.disk);
   if (parent && !engine.openFile) {
     throw new ConfigurationError("The SQLite engine does not support disk backing");
@@ -239,6 +268,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
   };
   let lastVerifiedAt = 0;
   let needsVerification = false;
+  let didWarnAboutSize = false;
   let current!: Snapshot;
   let workspace: string | undefined;
   let inFlightRefresh: Promise<RefreshResult> | undefined;
@@ -252,6 +282,24 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
       onEvent?.(event);
     } catch {
       // Observers do not participate in database operations.
+    }
+  }
+
+  function warnAboutSize(byteLength: number) {
+    if (didWarnAboutSize || byteLength === 0 || byteLength < sizeWarningBytes) return;
+
+    didWarnAboutSize = true;
+    const percent = (byteLength / maxDatabaseBytes) * 100;
+    emit({ type: "sizeWarning", byteLength, maxDatabaseBytes, percent });
+
+    if (logSizeWarnings) {
+      try {
+        console.warn(
+          `Puddle database "${key}" is ${byteLength} bytes of its ${maxDatabaseBytes}-byte limit. Raise maxDatabaseBytes or set it to Infinity to disable the limit.`,
+        );
+      } catch {
+        // Logging must not affect database operations.
+      }
     }
   }
 
@@ -326,11 +374,14 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     const previous = current;
     current = next;
     if (previous.readers === 0) closeSnapshot(previous.conn, previous.file);
+    warnAboutSize(next.byteLength);
   }
 
   function getObject() {
     counts.gets++;
-    return store.get(key, { maxBytes: maxDatabaseBytes });
+    return maxDatabaseBytes === Infinity
+      ? store.get(key)
+      : store.get(key, { maxBytes: maxDatabaseBytes });
   }
 
   try {
@@ -340,6 +391,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     }
     current = snapshot(await getObject());
     verified();
+    warnAboutSize(current.byteLength);
   } catch (error) {
     if (current) closeSnapshot(current.conn, current.file);
     removeWorkspace();

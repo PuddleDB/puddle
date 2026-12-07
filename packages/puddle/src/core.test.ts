@@ -1,7 +1,8 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   AmbiguousWriteError,
   ConditionalWriteUnsupportedError,
+  ConfigurationError,
   DatabaseClosedError,
   DatabaseTooLargeError,
   InvalidDatabaseError,
@@ -26,6 +27,7 @@ const connect: typeof open = async (...args) => {
 };
 afterEach(async () => {
   await Promise.all(clients.splice(0).map((client) => client.close()));
+  vi.restoreAllMocks();
 });
 
 it("creates the first object conditionally and boots another client from its snapshot", async () => {
@@ -377,7 +379,7 @@ it("reapplies initConnection on boot, conflict reload, refresh and failed-upload
 
 it("restores the committed snapshot and avoids uploads past the byte limit", async () => {
   const store = new MemoryStore();
-  const client = await connect(store, { maxDatabaseBytes: 8192 });
+  const client = await connect(store, { maxDatabaseBytes: 8192, sizeWarningPercent: false });
   await create(client);
   await expect(insert(client, "x".repeat(16_000))).rejects.toBeInstanceOf(DatabaseTooLargeError);
   expect(store.puts).toHaveLength(1);
@@ -385,6 +387,123 @@ it("restores the committed snapshot and avoids uploads past the byte limit", asy
   await expect(connect(store, { maxDatabaseBytes: 1 })).rejects.toBeInstanceOf(
     DatabaseTooLargeError,
   );
+});
+
+it.each([0, -1, NaN, -Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+  "rejects maxDatabaseBytes %s",
+  async (maxDatabaseBytes) => {
+    await expect(connect(new MemoryStore(), { maxDatabaseBytes })).rejects.toBeInstanceOf(
+      ConfigurationError,
+    );
+  },
+);
+
+it.each([0, 100, -1, NaN, Infinity])(
+  "rejects sizeWarningPercent %s",
+  async (sizeWarningPercent) => {
+    await expect(connect(new MemoryStore(), { sizeWarningPercent })).rejects.toBeInstanceOf(
+      ConfigurationError,
+    );
+  },
+);
+
+it("loads, refreshes, and commits large snapshots with an uncapped GET and no warnings", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const store = new MemoryStore();
+  const writer = await connect(store, { maxDatabaseBytes: 128 * 1024 });
+  await create(writer);
+  const largeValue = "x".repeat(32_000);
+  await insert(writer, largeValue);
+  await expect(connect(store, { maxDatabaseBytes: 8192 })).rejects.toBeInstanceOf(
+    DatabaseTooLargeError,
+  );
+
+  const get = vi.spyOn(store, "get");
+  const onEvent = vi.fn<(event: PuddleEvent) => void>();
+  const client = await connect(store, { maxDatabaseBytes: Infinity, onEvent });
+  await expectRows(client, [largeValue]);
+  await insert(writer, "remote");
+  expect(await client.refresh()).toMatchObject({ changed: true });
+  expect(get.mock.calls).toEqual([["db"], ["db"]]);
+  await insert(client, "local");
+  await expectRows(client, ["local", "remote", largeValue]);
+  expect(onEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: "sizeWarning" }));
+  expect(warn).not.toHaveBeenCalled();
+});
+
+it.each(
+  ["open", "refresh", "commit"].flatMap((phase) => [
+    { phase, disk: false },
+    { phase, disk: true },
+  ]),
+)(
+  "warns once when $phase first reaches the default threshold (disk: $disk)",
+  async ({ phase, disk }) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = new MemoryStore();
+    const writer = await connect(store);
+    const onEvent = vi.fn<(event: PuddleEvent) => void>();
+    if (phase === "open") await create(writer);
+    const client = await connect(store, { disk, maxDatabaseBytes: 10_240, onEvent });
+
+    if (phase !== "open") {
+      expect(warn).not.toHaveBeenCalled();
+      expect(onEvent).not.toHaveBeenCalled();
+    }
+    if (phase === "refresh") {
+      await create(writer);
+      expect(await client.refresh()).toMatchObject({ changed: true });
+    }
+    if (phase === "commit") await create(client);
+    expect(onEvent).toHaveBeenCalledWith({
+      type: "sizeWarning",
+      byteLength: 8192,
+      maxDatabaseBytes: 10_240,
+      percent: 80,
+    });
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringMatching(/db.*8192.*10240.*maxDatabaseBytes.*Infinity/),
+    );
+
+    await writer.refresh();
+    await insert(writer, "remote");
+    await client.refresh();
+    await insert(client, "local");
+    expect(onEvent.mock.calls.filter(([event]) => event.type === "sizeWarning")).toHaveLength(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("disables both warning deliveries with sizeWarningPercent false", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const onEvent = vi.fn<(event: PuddleEvent) => void>();
+  const client = await connect(new MemoryStore(), {
+    maxDatabaseBytes: 8192,
+    sizeWarningPercent: false,
+    onEvent,
+  });
+  await create(client);
+  expect(onEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: "sizeWarning" }));
+  expect(warn).not.toHaveBeenCalled();
+});
+
+it("uses a fractional threshold and emits the actual percentage with logging disabled", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const onEvent = vi.fn<(event: PuddleEvent) => void>();
+  const client = await connect(new MemoryStore(), {
+    maxDatabaseBytes: 16_384,
+    sizeWarningPercent: 49.5,
+    logSizeWarnings: false,
+    onEvent,
+  });
+  await create(client);
+  expect(onEvent).toHaveBeenCalledWith({
+    type: "sizeWarning",
+    byteLength: 8192,
+    maxDatabaseBytes: 16_384,
+    percent: 50,
+  });
+  expect(warn).not.toHaveBeenCalled();
 });
 
 it.each(["ifMatch", "ifNoneMatch"] as const)(

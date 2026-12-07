@@ -181,7 +181,8 @@ function requireGeneration(value: unknown): string {
 }
 
 async function readBody(response: Response, maxBytes: number | undefined): Promise<Uint8Array> {
-  if (maxBytes === undefined) return new Uint8Array(await response.arrayBuffer());
+  if (maxBytes === undefined || maxBytes === Infinity)
+    return new Uint8Array(await response.arrayBuffer());
   const contentLength = Number(response.headers.get("content-length"));
   if (contentLength > maxBytes) {
     await discardBody(response);

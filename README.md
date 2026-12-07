@@ -192,6 +192,14 @@ Writes are always serialized by the bucket, whether you run one instance or many
 
 If you need high write throughput on a single SQLite database or multi-gigabyte files, consider [Litestream](https://litestream.io/). For large analytical datasets over object storage, consider [DuckDB](https://duckdb.org/). For general operational workloads or high-throughput actors, use a managed relational database, [Cloudflare D1](https://developers.cloudflare.com/d1/), or [Durable Objects](https://developers.cloudflare.com/durable-objects/).
 
+## Database size limits
+
+`maxDatabaseBytes` caps snapshot downloads and uploads at 64 MiB by default. Set it to a positive safe integer in bytes to change the limit, or to `Infinity` to disable the limit and size warnings.
+
+With a finite limit, Puddle warns once per client when a snapshot first reaches `sizeWarningPercent` during open, refresh, or commit. The threshold defaults to `80` and accepts numbers greater than 0 and less than 100. Set `sizeWarningPercent: false` to disable warnings.
+
+The `sizeWarning` event reaches `onEvent` with `byteLength`, `maxDatabaseBytes`, and `percent`, the actual snapshot size as a percentage of the limit. Puddle also logs a warning by default. Set `logSizeWarnings: false` to suppress the console warning while keeping the event.
+
 ## Storage providers
 
 - **S3-compatible (`s3`):** Works with AWS S3, Cloudflare R2, MinIO, and other stores that enforce conditional `PutObject` preconditions (`If-Match` and `If-None-Match`). If you pass your own `@aws-sdk/client-s3` instance, configure `maxAttempts: 1`.
