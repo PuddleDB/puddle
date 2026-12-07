@@ -134,7 +134,7 @@ class S3Session<
   ): Promise<T> {
     this.logger?.logQuery(sql, params);
     if (this.conn) return execute(this.conn);
-    return isReadOnlySql(sql) ? this.client.read(execute) : this.client.write(execute);
+    return isReadOnlySql(sql) ? this.client.read(execute) : this.client.transact(execute);
   }
 
   prepareQuery(
@@ -158,7 +158,7 @@ class S3Session<
     fn: (session: S3Session<TFullSchema, TSchema>, conn: LocalSqliteConnection) => Promise<T>,
   ): Promise<T> {
     if (this.conn) return fn(this, this.conn);
-    return this.client.write((conn) =>
+    return this.client.transact((conn) =>
       fn(new S3Session(this.client, this.s3Dialect, this.schema, this.logger, conn), conn),
     );
   }

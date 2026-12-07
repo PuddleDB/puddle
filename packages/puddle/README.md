@@ -107,16 +107,14 @@ async function recordAgentStep(agentId: string, summary: string) {
   });
 
   try {
-    await client.write((conn) => {
+    await client.transact((conn) => {
       conn.exec(
         "CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, summary TEXT NOT NULL, created_at INTEGER NOT NULL)",
       );
       conn.run("INSERT INTO steps (summary, created_at) VALUES (?, ?)", [summary, Date.now()]);
     });
 
-    return await client.read((conn) =>
-      conn.all("SELECT id, summary, created_at FROM steps ORDER BY id DESC LIMIT 10"),
-    );
+    return await client.all("SELECT id, summary, created_at FROM steps ORDER BY id DESC LIMIT 10");
   } finally {
     await client.close();
   }
@@ -141,17 +139,21 @@ const client = await open({
 });
 
 try {
-  await client.write((conn) => {
-    conn.exec("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)");
-    conn.run("INSERT OR REPLACE INTO kv VALUES (?, ?)", ["env", "prod"]);
-  });
+  await client.exec("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)");
+  await client.run("INSERT OR REPLACE INTO kv VALUES (?, ?)", ["env", "prod"]);
 
-  const rows = await client.read((conn) => conn.all("SELECT * FROM kv"));
-  console.log(rows);
+  const row = await client.get<{ value: string }>("SELECT value FROM kv WHERE key = ?", ["env"]);
+  console.log(row?.value);
 } finally {
   await client.close();
 }
 ```
+
+### Query and transaction methods
+
+Use `all(sql, params)` for all matching rows and `get(sql, params)` for the first row or `undefined`. Both methods read from the local snapshot for read-only SQL and persist mutations such as `INSERT … RETURNING` before returning rows. Use `read(fn)` to run multiple reads against the same snapshot.
+
+Each sequential `run(sql, params)` or `exec(sql)` commits one snapshot upload. Use `transact(fn)` to batch multiple statements into one atomic transaction and one successful upload, as in the agent example. Concurrent writes can share an upload through group commit. If a conditional upload conflicts, Puddle reloads the latest snapshot and replays the SQL or transaction callback, so keep callbacks free of external side effects.
 
 ## How does it work?
 
@@ -201,13 +203,17 @@ If you need high write throughput on a single SQLite database or multi-gigabyte 
 
 ### Client methods
 
-| Method             | Description                                                                   |
-| :----------------- | :---------------------------------------------------------------------------- |
-| `client.read(fn)`  | Run a read callback against the local snapshot, refreshing when stale         |
-| `client.write(fn)` | Run a write transaction on a staging DB and persist via conditional `PUT`     |
-| `client.refresh()` | Check remote metadata immediately and swap the local snapshot if it changed   |
-| `client.stats()`   | Return current `etag`, `byteLength`, `lastVerifiedAt`, and operation counters |
-| `client.close()`   | Drain active reads and writes, then close SQLite and owned store resources    |
+| Method                     | Description                                                                   |
+| :------------------------- | :---------------------------------------------------------------------------- |
+| `client.all(sql, params?)` | Return all rows and persist changes for mutating SQL                          |
+| `client.get(sql, params?)` | Return the first row or `undefined` and persist changes for mutating SQL      |
+| `client.run(sql, params?)` | Execute one statement and return its mutation metadata                        |
+| `client.exec(sql)`         | Execute SQL in a transaction without returning rows                           |
+| `client.read(fn)`          | Run a read callback against the local snapshot, refreshing when stale         |
+| `client.transact(fn)`      | Run a write transaction on a staging DB and persist via conditional `PUT`     |
+| `client.refresh()`         | Check remote metadata immediately and swap the local snapshot if it changed   |
+| `client.stats()`           | Return current `etag`, `byteLength`, `lastVerifiedAt`, and operation counters |
+| `client.close()`           | Drain active reads and writes, then close SQLite and owned store resources    |
 
 ### Options
 
@@ -243,7 +249,7 @@ All errors extend `PuddleError` and carry a `.code` string:
 
 ### What happens when two writers collide?
 
-Every write runs inside a SQLite transaction on a staging copy and uploads with a conditional `PUT`. If another writer committed first, the bucket rejects the upload with `412` or `409`; Puddle downloads the latest file and replays the write callback up to `maxRetries` times. Keep write callbacks and `db.transaction()` callbacks free of external side effects, and configure per-connection pragmas in `initConnection`.
+Every write runs inside a SQLite transaction on a staging copy and uploads with a conditional `PUT`. If another writer committed first, the bucket rejects the upload with `412` or `409`; Puddle downloads the latest file and replays the write callback up to `maxRetries` times. Keep `client.transact()` and `db.transaction()` callbacks free of external side effects, and configure per-connection pragmas in `initConnection`.
 
 ### How big can a database be?
 

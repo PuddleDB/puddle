@@ -79,9 +79,9 @@ export function open(
 export type Client = Awaited<ReturnType<typeof open>>;
 
 export const create = (client: Client) =>
-  client.write((conn) => conn.exec("CREATE TABLE IF NOT EXISTS entries (value TEXT)"));
+  client.transact((conn) => conn.exec("CREATE TABLE IF NOT EXISTS entries (value TEXT)"));
 export const insert = (client: Client, value: string) =>
-  client.write((conn) => conn.run("INSERT INTO entries VALUES (?)", [value]));
+  client.transact((conn) => conn.run("INSERT INTO entries VALUES (?)", [value]));
 export const rows = (client: Client) =>
   client.read((conn) => conn.all("SELECT value FROM entries ORDER BY value", [], true).flat());
 export const expectRows = async (client: Client, values: string[]) =>

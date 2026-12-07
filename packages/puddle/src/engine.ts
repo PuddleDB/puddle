@@ -4,7 +4,7 @@ export interface RunResult {
   lastInsertRowid: number | bigint;
 }
 
-/** Synchronous in-memory SQLite connection passed to `read` and `write` callbacks. */
+/** Synchronous in-memory SQLite connection passed to `read` and `transact` callbacks. */
 export interface LocalSqliteConnection {
   exec(sql: string): void;
   run(sql: string, params?: unknown[]): RunResult;
