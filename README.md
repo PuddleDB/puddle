@@ -34,7 +34,11 @@ Because every committed state is a plain SQLite file in object storage, standard
 
 ## Quickstart
 
-Requires Node.js 24.16+ or Bun 1.4.5+.
+Choose an entry point for your runtime.
+
+- Node.js 20+ with `better-sqlite3` 9+: `@puddledb/puddle/better-sqlite3`. On Node.js 20, install a compatible driver release such as `better-sqlite3@12`.
+- Node.js 24.16+ with built-in `node:sqlite`: `@puddledb/puddle/node`.
+- Bun 1.4.5+: `@puddledb/puddle/bun`.
 
 ```sh
 npm install @puddledb/puddle
@@ -44,7 +48,7 @@ npm install drizzle-orm
 
 ### With Drizzle
 
-Import `drizzle` from `@puddledb/puddle/node` on Node.js or `@puddledb/puddle/bun` on Bun. Standard Drizzle options (`schema`, `logger`, `casing`) work out of the box, including relational queries (`db.query.*`).
+Import `drizzle` from the entry point for your runtime. Standard Drizzle options (`schema`, `logger`, `casing`) work out of the box, including relational queries (`db.query.*`).
 
 ```ts
 import { sql } from "drizzle-orm";
@@ -92,10 +96,10 @@ try {
 
 ### Per-agent or per-workspace databases
 
-Use `createBucket` to create a `PuddleBucket` that manages multiple databases. Pass the object key to `bucket.read(key, fn)` or `bucket.transact(key, fn)`. The bucket opens each database on first use.
+Use `createBucket` to create a `PuddleBucket` that manages multiple databases. Pass the object key to `bucket.read(key, fn)` or `bucket.transact(key, fn)`. The bucket opens each database on first use. Import `createBucket` from the entry point for your runtime.
 
 ```ts
-import { createBucket } from "@puddledb/puddle/node"; // or "@puddledb/puddle/bun"
+import { createBucket } from "@puddledb/puddle/node";
 
 const bucket = createBucket({
   s3: { bucket: "my-agent-state", region: "us-east-1" },

@@ -28,7 +28,11 @@ Because every committed state is a plain SQLite file in object storage, standard
 
 ## Quickstart
 
-Requires Node.js 24.16+ or Bun 1.4.5+.
+Choose an entry point for your runtime.
+
+- Node.js 20+ with `better-sqlite3` 9+: `@puddledb/puddle/better-sqlite3`. On Node.js 20, install a compatible driver release such as `better-sqlite3@12`.
+- Node.js 24.16+ with built-in `node:sqlite`: `@puddledb/puddle/node`.
+- Bun 1.4.5+: `@puddledb/puddle/bun`.
 
 ```sh
 npm install @puddledb/puddle
@@ -38,7 +42,7 @@ npm install drizzle-orm
 
 ### With Drizzle
 
-Import `drizzle` from `@puddledb/puddle/node` on Node.js or `@puddledb/puddle/bun` on Bun. Standard Drizzle options (`schema`, `logger`, `casing`) work out of the box, including relational queries (`db.query.*`).
+Import `drizzle` from the entry point for your runtime. Standard Drizzle options (`schema`, `logger`, `casing`) work out of the box, including relational queries (`db.query.*`).
 
 ```ts
 import { sql } from "drizzle-orm";
@@ -86,10 +90,10 @@ try {
 
 ### Per-agent or per-workspace databases
 
-Use `createBucket` to create a `PuddleBucket` that manages multiple databases. Pass the object key to `bucket.read(key, fn)` or `bucket.transact(key, fn)`. The bucket opens each database on first use.
+Use `createBucket` to create a `PuddleBucket` that manages multiple databases. Pass the object key to `bucket.read(key, fn)` or `bucket.transact(key, fn)`. The bucket opens each database on first use. Import `createBucket` from the entry point for your runtime.
 
 ```ts
-import { createBucket } from "@puddledb/puddle/node"; // or "@puddledb/puddle/bun"
+import { createBucket } from "@puddledb/puddle/node";
 
 const bucket = createBucket({
   s3: { bucket: "my-agent-state", region: "us-east-1" },
@@ -192,12 +196,13 @@ If you need high write throughput on a single SQLite database or multi-gigabyte 
 
 ### Entry points
 
-| Import path                | Exports                                                                                                                                                     |
-| :------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@puddledb/puddle`         | `openPuddle`, `createPuddleBucket`, `createS3ObjectStore`, `createGcsObjectStore`, `verifyStoreConditionalWrites`, error classes, and TypeScript interfaces |
-| `@puddledb/puddle/node`    | `open`, `createBucket`, `drizzle`, `nodeSqliteEngine`                                                                                                       |
-| `@puddledb/puddle/bun`     | `open`, `createBucket`, `drizzle`, `bunSqliteEngine`                                                                                                        |
-| `@puddledb/puddle/drizzle` | `drizzle(client, config?)`                                                                                                                                  |
+| Import path                       | Exports                                                                                                                                                     |
+| :-------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@puddledb/puddle`                | `openPuddle`, `createPuddleBucket`, `createS3ObjectStore`, `createGcsObjectStore`, `verifyStoreConditionalWrites`, error classes, and TypeScript interfaces |
+| `@puddledb/puddle/node`           | `open`, `createBucket`, `drizzle`, `nodeSqliteEngine`                                                                                                       |
+| `@puddledb/puddle/better-sqlite3` | `open`, `createBucket`, `drizzle`, `betterSqlite3Engine`, `createBetterSqlite3Engine`                                                                       |
+| `@puddledb/puddle/bun`            | `open`, `createBucket`, `drizzle`, `bunSqliteEngine`                                                                                                        |
+| `@puddledb/puddle/drizzle`        | `drizzle(client, config?)`                                                                                                                                  |
 
 ### Client methods
 
@@ -262,15 +267,15 @@ The bucket forwards client options such as `disk` and `maxStalenessMs` to each d
 
 All errors extend `PuddleError` and carry a `.code` string:
 
-| Error                              | `.code`                         | Meaning                                                               |
-| :--------------------------------- | :------------------------------ | :-------------------------------------------------------------------- |
-| `ConfigurationError`               | `CONFIGURATION`                 | Invalid options, credentials, or Node version (< 24.16)               |
-| `ConditionalWriteUnsupportedError` | `CONDITIONAL_WRITE_UNSUPPORTED` | Store does not enforce conditional writes or omitted version metadata |
-| `ConflictError`                    | `CONFLICT`                      | Conditional upload retries exhausted (`attempts`, `lastEtag`)         |
-| `AmbiguousWriteError`              | `AMBIGUOUS_WRITE`               | Upload failed and the remote commit outcome could not be confirmed    |
-| `DatabaseTooLargeError`            | `DATABASE_TOO_LARGE`            | Downloaded or serialized database exceeds `maxDatabaseBytes`          |
-| `InvalidDatabaseError`             | `INVALID_DATABASE`              | Remote bytes are not a valid SQLite 3 database                        |
-| `DatabaseClosedError`              | `DATABASE_CLOSED`               | Operation attempted after `close()` started                           |
+| Error                              | `.code`                         | Meaning                                                                   |
+| :--------------------------------- | :------------------------------ | :------------------------------------------------------------------------ |
+| `ConfigurationError`               | `CONFIGURATION`                 | Invalid options, credentials, or Node version for `@puddledb/puddle/node` |
+| `ConditionalWriteUnsupportedError` | `CONDITIONAL_WRITE_UNSUPPORTED` | Store does not enforce conditional writes or omitted version metadata     |
+| `ConflictError`                    | `CONFLICT`                      | Conditional upload retries exhausted (`attempts`, `lastEtag`)             |
+| `AmbiguousWriteError`              | `AMBIGUOUS_WRITE`               | Upload failed and the remote commit outcome could not be confirmed        |
+| `DatabaseTooLargeError`            | `DATABASE_TOO_LARGE`            | Downloaded or serialized database exceeds `maxDatabaseBytes`              |
+| `InvalidDatabaseError`             | `INVALID_DATABASE`              | Remote bytes are not a valid SQLite 3 database                            |
+| `DatabaseClosedError`              | `DATABASE_CLOSED`               | Operation attempted after `close()` started                               |
 
 ## FAQ
 

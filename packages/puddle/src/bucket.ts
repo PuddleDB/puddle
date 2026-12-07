@@ -15,7 +15,7 @@ export type PuddleBucketOptions = Without<PuddleOptions, "key" | "verifyConditio
   onBucketEvent?: (event: PuddleBucketEvent) => void;
 };
 
-/** Options for the Node and Bun entry points, which supply the SQLite engine. */
+/** Options for the runtime entry points, which supply the SQLite engine. */
 export type RuntimePuddleBucketOptions = Without<PuddleBucketOptions, "engine">;
 
 export type PuddleBucketEvent = { type: "open" | "hit" | "evict"; key: string } | { type: "close" };
@@ -50,8 +50,18 @@ interface Entry {
   opening: Promise<PuddleClient>;
   client?: PuddleClient;
   leases: number;
-  retirement?: ReturnType<typeof Promise.withResolvers<void>>;
+  retirement?: ReturnType<typeof createRetirement>;
   closing: boolean;
+}
+
+function createRetirement() {
+  let resolve!: () => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
 }
 
 function validateKey(key: string) {
@@ -114,7 +124,7 @@ export function createPuddleBucket(options: PuddleBucketOptions): PuddleBucket {
   }
 
   function retire(key: string, entry: Entry, evicted: boolean): Promise<void> {
-    const retirement = (entry.retirement ??= Promise.withResolvers<void>());
+    const retirement = (entry.retirement ??= createRetirement());
     if (entry.leases === 0 && !entry.closing) {
       entry.closing = true;
       const emitEviction = evicted && entry.client !== undefined;
