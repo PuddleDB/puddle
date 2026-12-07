@@ -4,6 +4,11 @@ import { openPuddle, type PuddleClient, type RuntimePuddleOptions } from "./core
 import type { PuddleDatabase } from "./drizzle.js";
 import type { LocalSqliteConnection, LocalSqliteEngine } from "./engine.js";
 import { ConfigurationError } from "./errors.js";
+import {
+  createPuddleBucket,
+  type PuddleBucket,
+  type RuntimePuddleBucketOptions,
+} from "./bucket.js";
 
 // Older @types/node 24.x releases omit serialize/deserialize added in Node 24.16.
 type SerializableDatabaseSync = DatabaseSync & {
@@ -68,6 +73,11 @@ function wrapConnection(db: SerializableDatabaseSync): LocalSqliteConnection {
 /** Open a {@link PuddleClient} using Node's built-in `node:sqlite` engine. */
 export function open(options: RuntimePuddleOptions): Promise<PuddleClient> {
   return openPuddle({ ...options, engine: nodeSqliteEngine });
+}
+
+/** Create a bucket using the Node SQLite engine. */
+export function createBucket(options: RuntimePuddleBucketOptions): PuddleBucket {
+  return createPuddleBucket({ ...options, engine: nodeSqliteEngine });
 }
 
 /**

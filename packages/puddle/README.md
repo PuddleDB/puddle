@@ -8,9 +8,9 @@ Little SQLite databases in your bucket.
 
 Puddle is a database persistence layer that puts SQLite directly onto standard cloud storage buckets like S3 or Google Cloud Storage.
 
-It pairs naturally with serverless runtimes like Cloud Run and AWS Lambda, letting you run stateful services that scale to zero without provisioning persistent disks or always-on databases. Because each database is a single file in a bucket, you can run one database for a small service or shard into thousands of isolated databases per agent, workspace, or tenant, like a lightweight, bucket-backed alternative to Durable Objects.
+It pairs naturally with serverless runtimes like Cloud Run and AWS Lambda, letting you run stateful services that scale to zero without provisioning persistent disks or always-on databases. There are no connection pools to manage. Because each database is a single file in a bucket, you can run one database for a small service or shard into thousands of isolated databases per agent, workspace, or tenant, like a lightweight, bucket-backed alternative to Durable Objects.
 
-If you do not need a data lake, WAL streaming, or connection pools, choose Puddle for simple SQLite workloads.
+Choose Puddle for simple SQLite workloads that fit in database files stored in a bucket.
 
 > Built by the team behind [protos.rip](https://protos.rip) for diskless deployments of [Protorip Registry Server](https://github.com/Protorip/registry-server).
 
@@ -86,42 +86,40 @@ try {
 
 ### Per-agent or per-workspace databases
 
-Create one `ObjectStore` once at startup and pass it to `open` or `drizzle` with a per-entity `key`. Calling `client.close()` releases the local SQLite database while keeping the shared store open.
+Use `createBucket` to create a `PuddleBucket` that manages multiple databases. Pass the object key to `bucket.read(key, fn)` or `bucket.transact(key, fn)`. The bucket opens each database on first use.
 
 ```ts
-import { createS3ObjectStore } from "@puddledb/puddle";
-import { open } from "@puddledb/puddle/node"; // or "@puddledb/puddle/bun"
+import { createBucket } from "@puddledb/puddle/node"; // or "@puddledb/puddle/bun"
 
-const store = createS3ObjectStore({
-  bucket: "my-agent-state",
-  region: "us-east-1",
+const bucket = createBucket({
+  s3: { bucket: "my-agent-state", region: "us-east-1" },
 });
 
 async function recordAgentStep(agentId: string, summary: string) {
-  const client = await open({
-    store,
-    key: `agents/${agentId}.db`,
-    initConnection(conn) {
-      conn.exec("PRAGMA foreign_keys = ON;");
-    },
+  await bucket.transact(`agents/${agentId}.db`, (conn) => {
+    conn.exec("CREATE TABLE IF NOT EXISTS steps (summary TEXT NOT NULL)");
+    conn.run("INSERT INTO steps (summary) VALUES (?)", [summary]);
   });
 
-  try {
-    await client.transact((conn) => {
-      conn.exec(
-        "CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, summary TEXT NOT NULL, created_at INTEGER NOT NULL)",
-      );
-      conn.run("INSERT INTO steps (summary, created_at) VALUES (?, ?)", [summary, Date.now()]);
-    });
-
-    return await client.all("SELECT id, summary, created_at FROM steps ORDER BY id DESC LIMIT 10");
-  } finally {
-    await client.close();
-  }
+  return bucket
+    .client(`agents/${agentId}.db`)
+    .all("SELECT summary FROM steps ORDER BY rowid DESC LIMIT 10");
 }
 ```
 
-For short-lived serverless invocations or agent turns, opening and closing a client per turn keeps memory bounded. If a long-lived server caches open clients across requests, bound the cache size and call `client.close()` on eviction.
+To query the same database with Drizzle, pass a keyed client from the bucket.
+
+```ts
+import { drizzle } from "@puddledb/puddle/drizzle";
+import { sql } from "drizzle-orm";
+
+const agentId = "agent-42";
+await recordAgentStep(agentId, "Started");
+const db = drizzle(bucket.client(`agents/${agentId}.db`));
+const steps = await db.all(sql`SELECT summary FROM steps`);
+```
+
+Call `await bucket.close()` during application shutdown.
 
 ### On Cloud Run with Google Cloud Storage
 
@@ -194,12 +192,12 @@ If you need high write throughput on a single SQLite database or multi-gigabyte 
 
 ### Entry points
 
-| Import path                | Exports                                                                                                                               |
-| :------------------------- | :------------------------------------------------------------------------------------------------------------------------------------ |
-| `@puddledb/puddle`         | `openPuddle`, `createS3ObjectStore`, `createGcsObjectStore`, `verifyStoreConditionalWrites`, error classes, and TypeScript interfaces |
-| `@puddledb/puddle/node`    | `open`, `drizzle`, `nodeSqliteEngine`                                                                                                 |
-| `@puddledb/puddle/bun`     | `open`, `drizzle`, `bunSqliteEngine`                                                                                                  |
-| `@puddledb/puddle/drizzle` | `drizzle(client, config?)`                                                                                                            |
+| Import path                | Exports                                                                                                                                                     |
+| :------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@puddledb/puddle`         | `openPuddle`, `createPuddleBucket`, `createS3ObjectStore`, `createGcsObjectStore`, `verifyStoreConditionalWrites`, error classes, and TypeScript interfaces |
+| `@puddledb/puddle/node`    | `open`, `createBucket`, `drizzle`, `nodeSqliteEngine`                                                                                                       |
+| `@puddledb/puddle/bun`     | `open`, `createBucket`, `drizzle`, `bunSqliteEngine`                                                                                                        |
+| `@puddledb/puddle/drizzle` | `drizzle(client, config?)`                                                                                                                                  |
 
 ### Client methods
 
@@ -233,6 +231,32 @@ If you need high write throughput on a single SQLite database or multi-gigabyte 
 | `onEvent`                 | `undefined`    | Observer for `commit`, `refresh`, `conflict`, and `error` events                        |
 
 Set `disk: true` to keep active and staging snapshots in a per-client directory under the OS temp directory. Use `disk: { dir: "/path/to/temp" }` to choose an existing, writable parent directory. `client.close()` removes the per-client directory. The bucket remains the durable store, and each upload and download still buffers the full snapshot.
+
+### Bucket methods
+
+| Method                     | Description                                                                                                                                                                                                                                                                                                                                                        |
+| :------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bucket.read(key, fn)`     | Lease the database for a read and refresh its snapshot according to the configured read policy.                                                                                                                                                                                                                                                                    |
+| `bucket.transact(key, fn)` | Lease the database for a write transaction and persist the updated snapshot to object storage.                                                                                                                                                                                                                                                                     |
+| `bucket.refresh(key)`      | Lease the database and check for a newer snapshot immediately.                                                                                                                                                                                                                                                                                                     |
+| `bucket.lease(key, fn)`    | Hold one client across multiple operations until the callback settles. Use the client only inside the callback and let the bucket close it.                                                                                                                                                                                                                        |
+| `bucket.client(key)`       | Get a lazy client handle for Drizzle or direct SQL with `all`, `get`, `run`, and `exec`. Each operation acquires its own lease and reopens the database if it was evicted. Handle stats reflect the resident client and return zero counters and a null ETag when the client is absent or the handle is closed. Closing the handle disables it and evicts the key. |
+| `bucket.evict(key)`        | Wait for active leases on the key, then close the cached client. Returns whether it evicted a client. Await eviction outside leased callbacks.                                                                                                                                                                                                                     |
+| `bucket.stats()`           | Report client count (including pending opens), snapshot bytes, hits, misses, evictions, and active leases. Coalesced accesses to a pending open count as hits.                                                                                                                                                                                                     |
+| `bucket.close()`           | Drain accepted work, close cached clients, and close the store if the bucket created it. New database operations fail with `DatabaseClosedError` once shutdown begins. Await shutdown outside leased callbacks.                                                                                                                                                    |
+
+### Bucket options
+
+| Option                 | Default                 | Description                                                                                                                          |
+| :--------------------- | :---------------------- | :----------------------------------------------------------------------------------------------------------------------------------- |
+| `store` / `s3` / `gcs` | Required                | Supply one storage source for all keys. The caller retains ownership of a supplied `store`.                                          |
+| `maxClients`           | `64`                    | Client count at which idle eviction starts. Accepts a positive safe integer or `Infinity` to disable the count limit.                |
+| `maxTotalBytes`        | `268_435_456` (256 MiB) | Total current snapshot bytes at which idle eviction starts. Accepts a positive safe integer or `Infinity` to disable the byte limit. |
+| `onBucketEvent`        | `undefined`             | Observe `open`, `hit`, `evict`, and `close` events.                                                                                  |
+
+When either limit is exceeded, the bucket evicts the least recently used idle clients first. Active leases can temporarily exceed either limit. With a finite byte limit, a snapshot larger than that limit is evicted once idle. The per-database `maxDatabaseBytes` still applies to downloads and writes.
+
+The bucket forwards client options such as `disk` and `maxStalenessMs` to each database. With `@puddledb/puddle`, use `createPuddleBucket({ ...options, engine })` to supply the SQLite engine explicitly.
 
 ### Errors
 

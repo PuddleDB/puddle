@@ -3,6 +3,11 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { openPuddle, type PuddleClient, type RuntimePuddleOptions } from "./core.js";
 import type { PuddleDatabase } from "./drizzle.js";
 import type { LocalSqliteConnection, LocalSqliteEngine } from "./engine.js";
+import {
+  createPuddleBucket,
+  type PuddleBucket,
+  type RuntimePuddleBucketOptions,
+} from "./bucket.js";
 
 /** {@link LocalSqliteEngine} backed by Bun's built-in `bun:sqlite` module. */
 export const bunSqliteEngine: LocalSqliteEngine = {
@@ -45,6 +50,11 @@ function wrapConnection(db: Database): LocalSqliteConnection {
 /** Open a {@link PuddleClient} using Bun's built-in `bun:sqlite` module. */
 export function open(options: RuntimePuddleOptions): Promise<PuddleClient> {
   return openPuddle({ ...options, engine: bunSqliteEngine });
+}
+
+/** Create a bucket using the Bun SQLite engine. */
+export function createBucket(options: RuntimePuddleBucketOptions): PuddleBucket {
+  return createPuddleBucket({ ...options, engine: bunSqliteEngine });
 }
 
 /**
