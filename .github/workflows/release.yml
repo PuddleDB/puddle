@@ -1,0 +1,367 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/*/package.json"
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "Stage via OIDC, finalize after npm approval, or bootstrap initial 0.1.0 with NPM_TOKEN"
+        type: choice
+        required: true
+        default: stage
+        options:
+          - stage
+          - finalize
+          - bootstrap
+      packages:
+        description: "Optional comma-separated package directories (e.g. puddle); leave blank for all pending"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release packages
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      phase: ${{ steps.plan.outputs.phase }}
+      commit: ${{ steps.plan.outputs.commit }}
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .node-version
+      - id: plan
+        name: Resolve and validate release targets
+        env:
+          RELEASE_PHASE: ${{ github.event_name == 'push' && 'stage' || inputs.phase }}
+          REQUESTED_PACKAGES: ${{ inputs.packages }}
+          BEFORE_SHA: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { execFileSync } from "node:child_process";
+          import { appendFileSync, existsSync, readFileSync } from "node:fs";
+
+          const TOPO_ORDER = ["puddle"];
+
+          const phase = process.env.RELEASE_PHASE;
+          const eventName = process.env.GITHUB_EVENT_NAME;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const beforeSha = process.env.BEFORE_SHA;
+          const requestedRaw = (process.env.REQUESTED_PACKAGES ?? "").trim();
+          const headSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+
+          const readManifest = (dir) =>
+            JSON.parse(readFileSync(`packages/${dir}/package.json`, "utf8"));
+
+          const readManifestAt = (sha, dir) => {
+            try {
+              const raw = execFileSync("git", ["show", `${sha}:packages/${dir}/package.json`], {
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "ignore"],
+              });
+              return JSON.parse(raw);
+            } catch {
+              return null;
+            }
+          };
+
+          const hasGhRelease = (tag) => {
+            try {
+              execFileSync("gh", ["release", "view", tag, "--repo", repo], {
+                stdio: "ignore",
+              });
+              return true;
+            } catch {
+              return false;
+            }
+          };
+
+          const getRemoteTagSha = (tag) => {
+            const out = execFileSync("git", ["ls-remote", "--refs", "origin", `refs/tags/${tag}`], {
+              encoding: "utf8",
+            }).trim();
+            if (!out) return null;
+            execFileSync("git", ["fetch", "--no-tags", "origin", `refs/tags/${tag}`], {
+              stdio: "ignore",
+            });
+            return execFileSync("git", ["rev-parse", "FETCH_HEAD^{commit}"], {
+              encoding: "utf8",
+            }).trim();
+          };
+
+          const isPublishedOnNpm = async (name, version) => {
+            const encoded = encodeURIComponent(name);
+            const res = await fetch(`https://registry.npmjs.org/${encoded}/${encodeURIComponent(version)}`);
+            return res.ok;
+          };
+
+          let candidateDirs = TOPO_ORDER;
+          if (requestedRaw) {
+            const requested = new Set(
+              requestedRaw
+                .split(",")
+                .map((item) => item.trim())
+                .filter(Boolean),
+            );
+            for (const dir of requested) {
+              if (!TOPO_ORDER.includes(dir)) {
+                throw new Error(`Unknown package directory: ${dir}`);
+              }
+            }
+            candidateDirs = TOPO_ORDER.filter((dir) => requested.has(dir));
+          }
+
+          const targets = [];
+          for (const dir of candidateDirs) {
+            const manifest = readManifest(dir);
+            const { name, version } = manifest;
+            if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version)) {
+              throw new Error(`${name}: expected a stable semver version, got ${version}`);
+            }
+            const tag = `${name}@${version}`;
+
+            if (eventName === "push") {
+              if (/^0+$/.test(beforeSha ?? "")) continue;
+              const previous = readManifestAt(beforeSha, dir);
+              if (previous?.version === version) continue;
+            } else if (!requestedRaw) {
+              const existingTagSha = getRemoteTagSha(tag);
+              if ((phase === "stage" || phase === "bootstrap") && (await isPublishedOnNpm(name, version))) {
+                continue;
+              }
+              if (phase === "finalize" && existingTagSha !== headSha) continue;
+            }
+
+            if (phase === "stage" || phase === "bootstrap") {
+              const changelogPath = `packages/${dir}/CHANGELOG.md`;
+              if (!existsSync(changelogPath)) {
+                throw new Error(`Missing ${changelogPath} for ${tag}.`);
+              }
+              const changelog = readFileSync(changelogPath, "utf8");
+              if (!changelog.split(/\r?\n/).includes(`## ${version}`)) {
+                throw new Error(`Missing "## ${version}" heading in ${changelogPath}.`);
+              }
+            }
+
+            const existingTagSha = getRemoteTagSha(tag);
+            if (existingTagSha) {
+              if (eventName === "push" && existingTagSha !== headSha) {
+                throw new Error(`Tag ${tag} already points to ${existingTagSha}, expected ${headSha}.`);
+              }
+            } else if (phase === "finalize") {
+              throw new Error(`Tag ${tag} does not exist. Stage or bootstrap before finalizing.`);
+            }
+
+            if (phase === "finalize") {
+              if (!(await isPublishedOnNpm(name, version))) {
+                throw new Error(
+                  `${name}@${version} is not live on npm yet. Approve the staged package before finalizing.`,
+                );
+              }
+              if (hasGhRelease(tag)) {
+                throw new Error(`GitHub Release ${tag} already exists.`);
+              }
+            } else if (!existingTagSha) {
+              execFileSync(
+                "gh",
+                ["api", `repos/${repo}/git/refs`, "-f", `ref=refs/tags/${tag}`, "-f", `sha=${headSha}`, "--silent"],
+                { stdio: "inherit" },
+              );
+            }
+
+            targets.push({ dir, name, version, tag });
+          }
+
+          if (targets.length === 0) {
+            console.log("No package versions to release.");
+          } else {
+            console.log(`Resolved ${targets.length} release target(s): ${targets.map((t) => t.tag).join(", ")}`);
+          }
+
+          const out = process.env.GITHUB_OUTPUT;
+          appendFileSync(out, `phase=${targets.length ? phase : "none"}\n`);
+          appendFileSync(out, `commit=${headSha}\n`);
+          appendFileSync(out, `targets=${JSON.stringify(targets)}\n`);
+          EOF
+
+  npm:
+    needs: validate
+    name: ${{ needs.validate.outputs.phase == 'bootstrap' && 'Bootstrap npm packages' || 'Stage npm packages' }}
+    environment: npm-publish
+    if: needs.validate.outputs.phase == 'stage' || needs.validate.outputs.phase == 'bootstrap'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out validated commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - name: Set up pnpm
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Check workspace
+        run: pnpm check
+      - name: Verify packed packages
+        run: pnpm check:packages
+      - name: Pack and stage packages
+        env:
+          RELEASE_PHASE: ${{ needs.validate.outputs.phase }}
+          TARGETS_JSON: ${{ needs.validate.outputs.targets }}
+          NODE_AUTH_TOKEN: ${{ needs.validate.outputs.phase == 'bootstrap' && secrets.NPM_TOKEN || '' }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { execFileSync } from "node:child_process";
+          import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+          import { join } from "node:path";
+
+          const phase = process.env.RELEASE_PHASE;
+          const targets = JSON.parse(process.env.TARGETS_JSON);
+          const tarballRoot = join(process.env.RUNNER_TEMP, "puddle-tarballs");
+          mkdirSync(tarballRoot, { recursive: true });
+
+          const publishEnv = { ...process.env };
+          if (phase === "bootstrap") {
+            if (!process.env.NODE_AUTH_TOKEN) {
+              throw new Error("Bootstrap phase requires secrets.NPM_TOKEN in the npm-publish environment.");
+            }
+            const npmrcPath = join(process.env.RUNNER_TEMP, "bootstrap.npmrc");
+            writeFileSync(npmrcPath, "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n", {
+              mode: 0o600,
+            });
+            publishEnv.NPM_CONFIG_USERCONFIG = npmrcPath;
+          } else {
+            delete publishEnv.NODE_AUTH_TOKEN;
+          }
+
+          for (const target of targets) {
+            const pkgDir = join("packages", target.dir);
+            const destDir = join(tarballRoot, target.dir);
+            mkdirSync(destDir, { recursive: true });
+
+            execFileSync("pnpm", ["pack", "--pack-destination", destDir], {
+              cwd: pkgDir,
+              stdio: "inherit",
+            });
+
+            const files = readdirSync(destDir).filter((f) => f.endsWith(".tgz"));
+            if (files.length !== 1) {
+              throw new Error(`Expected 1 tarball in ${destDir}, found ${files.length}`);
+            }
+            const tarball = join(destDir, files[0]);
+
+            const packedManifest = execFileSync("tar", ["-xOf", tarball, "package/package.json"], {
+              encoding: "utf8",
+            });
+            if (packedManifest.includes('"workspace:')) {
+              throw new Error(`${target.tag}: packed package.json still contains workspace: protocol.`);
+            }
+
+            if (phase === "bootstrap") {
+              console.log(`Staging ${target.tag} via bootstrap NPM_TOKEN...`);
+            } else {
+              console.log(`Staging ${target.tag} via OIDC Trusted Publishing...`);
+            }
+            execFileSync(
+              "pnpm",
+              ["dlx", "npm@11.15.0", "stage", "publish", tarball, "--access", "public"],
+              { stdio: "inherit", env: publishEnv },
+            );
+          }
+          EOF
+
+  draft-release:
+    name: Draft GitHub releases
+    needs: validate
+    if: needs.validate.outputs.phase == 'finalize'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out validated commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .node-version
+      - name: Draft per-package GitHub releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGETS_JSON: ${{ needs.validate.outputs.targets }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { execFileSync } from "node:child_process";
+          import { existsSync, readFileSync, writeFileSync } from "node:fs";
+          import { join } from "node:path";
+
+          const targets = JSON.parse(process.env.TARGETS_JSON);
+
+          const extractChangelog = (dir, version) => {
+            const path = join("packages", dir, "CHANGELOG.md");
+            if (!existsSync(path)) return "";
+            const lines = readFileSync(path, "utf8").split(/\r?\n/);
+            const heading = `## ${version}`;
+            const start = lines.indexOf(heading);
+            if (start === -1) return "";
+            const out = [];
+            for (let i = start + 1; i < lines.length; i += 1) {
+              if (lines[i].startsWith("## ")) break;
+              out.push(lines[i]);
+            }
+            return out.join("\n").trim();
+          };
+
+          for (const target of targets) {
+            const entry = extractChangelog(target.dir, target.version);
+            const notesFile = join(process.env.RUNNER_TEMP, `release-notes-${target.dir}.md`);
+            writeFileSync(notesFile, `${entry || `Release \`${target.tag}\`.`}\n`);
+
+            execFileSync(
+              "gh",
+              [
+                "release",
+                "create",
+                target.tag,
+                "--verify-tag",
+                "--draft",
+                "--title",
+                target.tag,
+                "--notes-file",
+                notesFile,
+              ],
+              { stdio: "inherit" },
+            );
+          }
+          EOF

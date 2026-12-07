@@ -1,0 +1,406 @@
+import { afterEach, expect, it } from "vitest";
+import {
+  AmbiguousWriteError,
+  ConditionalWriteUnsupportedError,
+  DatabaseClosedError,
+  DatabaseTooLargeError,
+  InvalidDatabaseError,
+  type PuddleEvent,
+} from "./index.js";
+import {
+  create,
+  expectRows,
+  gate,
+  insert,
+  MemoryStore,
+  open,
+  rows,
+  type Client,
+} from "./test-fixtures.js";
+
+const clients: Client[] = [];
+const connect: typeof open = async (...args) => {
+  const client = await open(...args);
+  clients.push(client);
+  return client;
+};
+afterEach(async () => {
+  await Promise.all(clients.splice(0).map((client) => client.close()));
+});
+
+it("creates the first object conditionally and boots another client from its snapshot", async () => {
+  const store = new MemoryStore();
+  const a = await connect(store);
+  expect(a.stats()).toMatchObject({ etag: null, gets: 1, byteLength: 0 });
+  await a.write((conn) =>
+    conn.exec("CREATE TABLE entries (value TEXT); INSERT INTO entries VALUES ('saved')"),
+  );
+  expect(store.puts).toEqual([{ ifNoneMatch: "*" }]);
+  await expectRows(await connect(store), ["saved"]);
+});
+
+it.each([new Uint8Array(512), new TextEncoder().encode("SQLite format 3\0".padEnd(512, "x"))])(
+  "rejects malformed stored SQLite bytes",
+  async (body) => {
+    const store = new MemoryStore();
+    store.objects.set("db", { etag: '"bad"', body });
+    await expect(connect(store)).rejects.toBeInstanceOf(InvalidDatabaseError);
+  },
+);
+
+it.each([412, 409])("preserves both concurrent writes after a %s conflict", async (status) => {
+  const store = new MemoryStore();
+  store.conflictStatus = status;
+  const a = await connect(store);
+  await create(a);
+  const b = await connect(store);
+  await Promise.all([insert(a, "a"), insert(b, "b")]);
+  expect(a.stats().conflicts + b.stats().conflicts).toBe(1);
+  await expectRows(await connect(store), ["a", "b"]);
+});
+
+it("converges when two instances migrate an empty store", async () => {
+  const store = new MemoryStore();
+  const [a, b] = await Promise.all([connect(store), connect(store)]);
+  await Promise.all([create(a), create(b)]);
+  expect(store.puts.slice(0, 2)).toEqual([{ ifNoneMatch: "*" }, { ifNoneMatch: "*" }]);
+  await expectRows(await connect(store), []);
+});
+
+it("keeps the conflict winner's snapshot after retry exhaustion", async () => {
+  const store = new MemoryStore();
+  const a = await connect(store);
+  await create(a);
+  const b = await connect(store, { maxRetries: 0 });
+  await insert(a, "winner");
+  await expect(insert(b, "discarded")).rejects.toMatchObject({
+    attempts: 1,
+    lastEtag: a.stats().etag,
+  });
+  await expectRows(b, ["winner"]);
+});
+
+it("rolls back a failed upload when remote ETag is unchanged", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store, { now: () => 0 });
+  await create(client);
+  store.beforePut = () => {
+    throw new Error("HTTP 500");
+  };
+  await expect(insert(client, "phantom")).rejects.toThrow("HTTP 500");
+  await expectRows(client, []);
+  expect(store.heads).toBe(1);
+});
+
+it("reconciles and resolves a successful PUT whose response was lost", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store, { now: () => 42 });
+  await create(client);
+  store.afterPut = () => {
+    throw new Error("timeout");
+  };
+  await expect(insert(client, "durable")).resolves.toMatchObject({ changes: 1 });
+  await expectRows(client, ["durable"]);
+  expect(client.stats()).toMatchObject({ heads: 1, gets: 2, lastVerifiedAt: 42 });
+});
+
+it("throws AmbiguousWriteError and forces verification when reconciliation cannot reach S3", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store, { now: () => 42 });
+  await create(client);
+  store.afterPut = () => {
+    throw new Error("timeout");
+  };
+  store.beforeHead = () => {
+    throw new Error("network down");
+  };
+  await expect(insert(client, "durable")).rejects.toBeInstanceOf(AmbiguousWriteError);
+  expect(client.stats().lastVerifiedAt).toBe(0);
+  store.beforeHead = undefined;
+  await expectRows(client, ["durable"]);
+  expect(client.stats().lastVerifiedAt).toBe(42);
+});
+
+it("rolls back a user error without sending a PUT", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store);
+  await create(client);
+  await expect(
+    client.write((conn) => {
+      conn.run("INSERT INTO entries VALUES ('phantom')");
+      throw new Error("callback failed");
+    }),
+  ).rejects.toThrow("callback failed");
+  expect(store.puts).toHaveLength(1);
+  await expectRows(client, []);
+});
+
+it("batches successful siblings and isolates a failed callback", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store);
+  await create(client);
+  const result = await Promise.allSettled([
+    insert(client, "a"),
+    client.write((conn) => {
+      conn.run("INSERT INTO entries VALUES ('failed')");
+      throw new Error("callback failed");
+    }),
+    insert(client, "b"),
+  ]);
+  expect(result.map(({ status }) => status)).toEqual(["fulfilled", "rejected", "fulfilled"]);
+  expect(store.puts).toHaveLength(2);
+  await expectRows(client, ["a", "b"]);
+});
+
+it("replays the entire batch including a callback that failed on stale state", async () => {
+  const store = new MemoryStore();
+  const a = await connect(store);
+  await create(a);
+  const b = await connect(store, {
+    random: () => 0.5,
+    sleep: async (ms) => {
+      expect(ms).toBe(12.5);
+    },
+  });
+  await insert(a, "remote");
+  await Promise.all([
+    b.write((conn) => {
+      if (!conn.get("SELECT * FROM entries WHERE value = 'remote'"))
+        throw new Error("missing prerequisite");
+      conn.run("INSERT INTO entries VALUES ('previously failed')");
+    }),
+    insert(b, "sibling"),
+  ]);
+  expect(b.stats()).toMatchObject({ puts: 2, conflicts: 1, batches: 1 });
+  await expectRows(b, ["previously failed", "remote", "sibling"]);
+});
+
+it("uses one PUT per callback with group commit disabled", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store, { groupCommit: false });
+  await create(client);
+  await Promise.all([insert(client, "a"), insert(client, "b")]);
+  expect(client.stats()).toMatchObject({ batches: 3, puts: 3 });
+});
+
+it("checks lazily, resets the TTL on writes, and coalesces concurrent stale readers", async () => {
+  const store = new MemoryStore();
+  let clock = 100;
+  const client = await connect(store, { now: () => clock, maxStalenessMs: 10 });
+  clock = 109;
+  await create(client);
+  clock = 110;
+  await expectRows(client, []);
+  expect(store.heads).toBe(0);
+  clock = 119;
+  const head = gate();
+  store.beforeHead = head.pause;
+  const reading = Promise.all(Array.from({ length: 10 }, () => rows(client)));
+  await head.entered;
+  expect(store.heads).toBe(1);
+  head.release();
+  expect(await reading).toEqual(Array.from({ length: 10 }, () => []));
+});
+
+it.each(["revalidate", "swr"] as const)(
+  "refreshes a previously booted replica in %s mode",
+  async (readMode) => {
+    const store = new MemoryStore();
+    const a = await connect(store);
+    await create(a);
+    const b = await connect(store, { readMode, maxStalenessMs: 0 });
+    await insert(a, "remote");
+    const head = gate();
+    store.beforeHead = head.pause;
+    const reading = rows(b);
+    await head.entered;
+    if (readMode === "swr") await expect(reading).resolves.toEqual([]);
+    const refresh = b.refresh();
+    head.release();
+    await expect(refresh).resolves.toMatchObject({ changed: true });
+    if (readMode === "revalidate") await expect(reading).resolves.toEqual(["remote"]);
+    await expectRows(b, ["remote"]);
+  },
+);
+
+it("discards a slow refresh download after a concurrent local commit", async () => {
+  const store = new MemoryStore();
+  const a = await connect(store);
+  await create(a);
+  const b = await connect(store);
+  await insert(a, "remote");
+  const download = gate();
+  store.afterGet = async () => {
+    store.afterGet = undefined;
+    await download.pause();
+  };
+  const refreshing = b.refresh();
+  await download.entered;
+  await insert(b, "local");
+  download.release();
+  await expect(refreshing).resolves.toEqual({ changed: false, etag: b.stats().etag });
+  await expectRows(b, ["local", "remote"]);
+});
+
+it("keeps async readers on their original snapshot through a concurrent write", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store);
+  await create(client);
+  const reader = gate();
+  const reading = client.read(async (conn) => {
+    await reader.pause();
+    return conn.all("SELECT value FROM entries");
+  });
+  await reader.entered;
+  await insert(client, "new");
+  reader.release();
+  await expect(reading).resolves.toEqual([]);
+  await expectRows(client, ["new"]);
+});
+
+it("skips automatic checks at Infinity but honors an explicit refresh", async () => {
+  const store = new MemoryStore();
+  const a = await connect(store);
+  await create(a);
+  const b = await connect(store, { maxStalenessMs: Infinity });
+  await insert(a, "remote");
+  await expectRows(b, []);
+  expect(store.heads).toBe(0);
+  await b.refresh();
+  await expectRows(b, ["remote"]);
+});
+
+it("reapplies initConnection on boot, conflict reload, refresh and failed-upload rollback", async () => {
+  const store = new MemoryStore();
+  const a = await connect(store);
+  await create(a);
+  let initialized = 0;
+  const b = await connect(store, {
+    initConnection: (conn) => {
+      initialized++;
+      conn.exec("PRAGMA foreign_keys = ON; CREATE TEMP TABLE connection_marker (value)");
+    },
+  });
+  async function check(expectedOpens: number) {
+    expect(initialized).toBe(expectedOpens);
+    expect(await b.read((conn) => conn.get("PRAGMA foreign_keys"))).toEqual({ foreign_keys: 1 });
+    expect(await b.read((conn) => conn.all("SELECT * FROM connection_marker"))).toEqual([]);
+  }
+  await check(1);
+  await insert(a, "external");
+  await insert(b, "retried");
+  await check(4);
+  await insert(a, "refreshed");
+  await b.refresh();
+  await check(5);
+  store.beforePut = () => {
+    throw new Error("failure");
+  };
+  await expect(insert(b, "rolled back")).rejects.toThrow("failure");
+  await check(7);
+});
+
+it("restores the committed snapshot and avoids uploads past the byte limit", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store, { maxDatabaseBytes: 8192 });
+  await create(client);
+  await expect(insert(client, "x".repeat(16_000))).rejects.toBeInstanceOf(DatabaseTooLargeError);
+  expect(store.puts).toHaveLength(1);
+  await expectRows(client, []);
+  await expect(connect(store, { maxDatabaseBytes: 1 })).rejects.toBeInstanceOf(
+    DatabaseTooLargeError,
+  );
+});
+
+it.each(["ifMatch", "ifNoneMatch"] as const)(
+  "detects ignored %s and removes the probe",
+  async (ignore) => {
+    const store = new MemoryStore();
+    store.ignore = ignore;
+    await expect(connect(store, { verifyConditionalWrites: true })).rejects.toBeInstanceOf(
+      ConditionalWriteUnsupportedError,
+    );
+    expect(store.objects.size).toBe(0);
+  },
+);
+
+it("verifies both conditions on a compliant store and removes the probe", async () => {
+  const store = new MemoryStore();
+  await connect(store, { verifyConditionalWrites: true });
+  expect(store.puts).toHaveLength(3);
+  expect(store.objects.size).toBe(0);
+});
+
+it("drains accepted writes on close and rejects subsequent operations", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store);
+  await create(client);
+  const putting = gate();
+  store.beforePut = putting.pause;
+  const written = insert(client, "pending");
+  await putting.entered;
+  const closing = client.close();
+  expect(client.close()).toBe(closing);
+  await expect(rows(client)).rejects.toBeInstanceOf(DatabaseClosedError);
+  await expect(insert(client, "late")).rejects.toBeInstanceOf(DatabaseClosedError);
+  await expect(client.refresh()).rejects.toBeInstanceOf(DatabaseClosedError);
+  putting.release();
+  await Promise.all([written, closing]);
+  await expectRows(await connect(store), ["pending"]);
+});
+
+it("serves committed rows during a pending PUT and ignores observer errors", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store, {
+    onEvent: () => {
+      throw new Error("observer");
+    },
+  });
+  await create(client);
+  const putting = gate();
+  store.beforePut = putting.pause;
+  const write = insert(client, "pending");
+  await putting.entered;
+  await expectRows(client, []);
+  putting.release();
+  await write;
+  await expectRows(client, ["pending"]);
+});
+
+it("emits byteLength, batchSize, attempts, changed, and durationMs on commit and refresh events", async () => {
+  const store = new MemoryStore();
+  const events: PuddleEvent[] = [];
+  let clock = 1_000;
+  const a = await connect(store, {
+    now: () => clock,
+    onEvent: (event) => events.push(event),
+  });
+  await create(a);
+  const b = await connect(store, { now: () => clock });
+  await insert(b, "from-b");
+
+  clock = 1_050;
+  await insert(a, "from-a");
+  clock = 1_100;
+  await a.refresh();
+
+  const commits = events.filter(
+    (event): event is Extract<PuddleEvent, { type: "commit" }> => event.type === "commit",
+  );
+  const conflictCommit = commits.at(-1)!;
+  expect(conflictCommit).toMatchObject({
+    batchSize: 1,
+    attempts: 2,
+    durationMs: 0,
+  });
+  expect(conflictCommit.byteLength).toBeGreaterThan(0);
+
+  const refreshes = events.filter(
+    (event): event is Extract<PuddleEvent, { type: "refresh" }> => event.type === "refresh",
+  );
+  expect(refreshes.at(-1)).toMatchObject({
+    changed: false,
+    durationMs: 0,
+  });
+  expect(refreshes.at(-1)!.byteLength).toBe(conflictCommit.byteLength);
+});

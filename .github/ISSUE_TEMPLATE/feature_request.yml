@@ -1,0 +1,19 @@
+name: Feature request
+description: Request a storage backend, ORM/framework adapter, or driver improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What SQLite workload, runtime target, or storage integration is missing?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the expected API or package contract.
+    validations:
+      required: true

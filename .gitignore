@@ -1,0 +1,28 @@
+# Dependencies and build output
+node_modules/
+.pnpm-store/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+*.tgz
+
+# Local environment and databases
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Local tools and editor files
+.claude/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

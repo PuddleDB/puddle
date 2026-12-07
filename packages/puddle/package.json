@@ -1,0 +1,84 @@
+{
+  "name": "@puddledb/puddle",
+  "version": "0.1.0",
+  "description": "SQLite persistence layer on standard cloud storage buckets (S3 and GCS)",
+  "keywords": [
+    "drizzle",
+    "gcs",
+    "object-storage",
+    "puddle",
+    "puddledb",
+    "s3",
+    "serverless",
+    "sqlite"
+  ],
+  "homepage": "https://github.com/PuddleDB/puddle#readme",
+  "bugs": {
+    "url": "https://github.com/PuddleDB/puddle/issues"
+  },
+  "license": "Apache-2.0",
+  "author": "Strange Computer (Marc Porciuncula)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PuddleDB/puddle.git",
+    "directory": "packages/puddle"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    },
+    "./bun": {
+      "types": "./dist/bun.d.ts",
+      "default": "./dist/bun.js"
+    },
+    "./drizzle": {
+      "types": "./dist/drizzle.d.ts",
+      "default": "./dist/drizzle.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
+    "test": "vitest run src/",
+    "check:bun": "bun scripts/check-bun.mjs",
+    "check:package": "node ../../scripts/check-package.mjs"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.700.0"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "@types/node": "^24.0.0",
+    "drizzle-orm": "^0.45.4",
+    "typescript": "^5.8.3",
+    "vitest": "4.1.11"
+  },
+  "peerDependencies": {
+    "drizzle-orm": ">=0.40.0"
+  },
+  "peerDependenciesMeta": {
+    "drizzle-orm": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "bun": ">=1.4.5",
+    "node": ">=24"
+  }
+}

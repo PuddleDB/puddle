@@ -1,0 +1,27 @@
+name: Bug report
+description: Report incorrect persistence, conflict replay, storage backend, or runtime adapter behavior
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Check existing issues first and omit any bucket credentials, signed URLs, or production data.
+  - type: input
+    id: versions
+    attributes:
+      label: Package and runtime versions
+      placeholder: "@puddledb/puddle 0.1.0, Node 24.20 / Bun 1.4.5, AWS S3 / R2 / GCS"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Include the minimal script, storage configuration (redacted), and expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output
+      render: text
