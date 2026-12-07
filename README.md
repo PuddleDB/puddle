@@ -113,16 +113,14 @@ async function recordAgentStep(agentId: string, summary: string) {
   });
 
   try {
-    await client.write((conn) => {
+    await client.transact((conn) => {
       conn.exec(
         "CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, summary TEXT NOT NULL, created_at INTEGER NOT NULL)",
       );
       conn.run("INSERT INTO steps (summary, created_at) VALUES (?, ?)", [summary, Date.now()]);
     });
 
-    return await client.read((conn) =>
-      conn.all("SELECT id, summary, created_at FROM steps ORDER BY id DESC LIMIT 10"),
-    );
+    return await client.all("SELECT id, summary, created_at FROM steps ORDER BY id DESC LIMIT 10");
   } finally {
     await client.close();
   }
@@ -147,17 +145,21 @@ const client = await open({
 });
 
 try {
-  await client.write((conn) => {
-    conn.exec("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)");
-    conn.run("INSERT OR REPLACE INTO kv VALUES (?, ?)", ["env", "prod"]);
-  });
+  await client.exec("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)");
+  await client.run("INSERT OR REPLACE INTO kv VALUES (?, ?)", ["env", "prod"]);
 
-  const rows = await client.read((conn) => conn.all("SELECT * FROM kv"));
-  console.log(rows);
+  const row = await client.get<{ value: string }>("SELECT value FROM kv WHERE key = ?", ["env"]);
+  console.log(row?.value);
 } finally {
   await client.close();
 }
 ```
+
+### Query and transaction methods
+
+Use `all(sql, params)` for all matching rows and `get(sql, params)` for the first row or `undefined`. Both methods read from the local snapshot for read-only SQL and persist mutations such as `INSERT … RETURNING` before returning rows. Use `read(fn)` to run multiple reads against the same snapshot.
+
+Each sequential `run(sql, params)` or `exec(sql)` commits one snapshot upload. Use `transact(fn)` to batch multiple statements into one atomic transaction and one successful upload, as in the agent example. Concurrent writes can share an upload through group commit. If a conditional upload conflicts, Puddle reloads the latest snapshot and replays the SQL or transaction callback, so keep callbacks free of external side effects.
 
 ## How does it work?
 

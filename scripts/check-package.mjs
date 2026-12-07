@@ -139,11 +139,12 @@ function createMemoryStore() {
 const store = createMemoryStore();
 const client = await open({ store, key: "smoke.db" });
 try {
-  await client.write((conn) => {
+  await client.transact((conn) => {
     conn.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
     conn.run("INSERT INTO items (name) VALUES (?)", ["hello"]);
   });
-  const rows = await client.read((conn) => conn.all("SELECT name FROM items"));
+  const rows = await client.all("SELECT name FROM items");
+  assert.equal((await client.get("SELECT name FROM items WHERE name = ?", ["hello"]))?.name, "hello");
   assert.deepEqual(rows.map((r) => r.name), ["hello"]);
 } finally {
   await client.close();

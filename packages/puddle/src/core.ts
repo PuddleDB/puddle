@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { LocalSqliteConnection, LocalSqliteEngine } from "./engine.js";
+import type { LocalSqliteConnection, LocalSqliteEngine, RunResult } from "./engine.js";
 import {
   AmbiguousWriteError,
   ConfigurationError,
@@ -9,6 +9,7 @@ import {
   InvalidDatabaseError,
 } from "./errors.js";
 import { createGcsObjectStore, type GcsObjectStoreConfig } from "./gcs.js";
+import { isReadOnlySql } from "./sql-classify.js";
 import {
   createS3ObjectStore,
   verifyStoreConditionalWrites,
@@ -137,7 +138,15 @@ export interface PuddleClient {
    * Execute a write callback inside an immediate SQLite transaction and persist the resulting
    * snapshot via conditional write preconditions before resolving. May replay on `412`/`409` conflicts.
    */
-  write<T>(fn: Callback<T>): Promise<T>;
+  transact<T>(fn: Callback<T>): Promise<T>;
+  /** Return all rows from one statement. Mutating statements resolve after their changes persist. */
+  all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
+  /** Return the first row, or `undefined` if no row matches. Mutations resolve after persistence. */
+  get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>;
+  /** Execute one statement in a transaction and return its mutation metadata after persistence. */
+  run(sql: string, params?: unknown[]): Promise<RunResult>;
+  /** Execute SQL in a transaction and resolve after persistence. */
+  exec(sql: string): Promise<void>;
   /** Check remote version metadata immediately and swap the local snapshot if a newer version exists. */
   refresh(): Promise<RefreshResult>;
   /** Return current snapshot metadata and cumulative operation counters. */
@@ -535,25 +544,43 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     }
   }
 
+  function read<T>(fn: Callback<T>): Promise<T> {
+    if (closing) return Promise.reject(new DatabaseClosedError());
+    counts.reads++;
+    const result = readSnapshot(fn);
+    pendingReads.add(result);
+    void result.then(
+      () => pendingReads.delete(result),
+      () => pendingReads.delete(result),
+    );
+    return result;
+  }
+
+  function transact<T>(fn: Callback<T>): Promise<T> {
+    if (closing) return Promise.reject(new DatabaseClosedError());
+    counts.writes++;
+    return new Promise<T>((resolve, reject) => {
+      queue.push({ run: fn, resolve: (value) => resolve(value as T), reject });
+      flush ??= Promise.resolve().then(drainWrites);
+    });
+  }
+
   return {
-    read<T>(fn: Callback<T>): Promise<T> {
-      if (closing) return Promise.reject(new DatabaseClosedError());
-      counts.reads++;
-      const result = readSnapshot(fn);
-      pendingReads.add(result);
-      void result.then(
-        () => pendingReads.delete(result),
-        () => pendingReads.delete(result),
-      );
-      return result;
+    read,
+    transact,
+    all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {
+      const execute = isReadOnlySql(sql) ? read : transact;
+      return execute((conn) => conn.all(sql, params) as T[]);
     },
-    write<T>(fn: Callback<T>): Promise<T> {
-      if (closing) return Promise.reject(new DatabaseClosedError());
-      counts.writes++;
-      return new Promise<T>((resolve, reject) => {
-        queue.push({ run: fn, resolve: (value) => resolve(value as T), reject });
-        flush ??= Promise.resolve().then(drainWrites);
-      });
+    get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined> {
+      const execute = isReadOnlySql(sql) ? read : transact;
+      return execute((conn) => (conn.get(sql, params) ?? undefined) as T | undefined);
+    },
+    run(sql, params) {
+      return transact((conn) => conn.run(sql, params));
+    },
+    exec(sql) {
+      return transact((conn) => conn.exec(sql));
     },
     refresh,
     stats: () => ({

@@ -32,11 +32,86 @@ it("creates the first object conditionally and boots another client from its sna
   const store = new MemoryStore();
   const a = await connect(store);
   expect(a.stats()).toMatchObject({ etag: null, gets: 1, byteLength: 0 });
-  await a.write((conn) =>
+  await a.transact((conn) =>
     conn.exec("CREATE TABLE entries (value TEXT); INSERT INTO entries VALUES ('saved')"),
   );
   expect(store.puts).toEqual([{ ifNoneMatch: "*" }]);
   await expectRows(await connect(store), ["saved"]);
+});
+
+it("reads parameterized queries from the snapshot without uploading", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store);
+  await create(client);
+  await insert(client, "saved");
+
+  await expect(
+    client.all<{ value: string }>("SELECT value FROM entries WHERE value = ?", ["saved"]),
+  ).resolves.toEqual([{ value: "saved" }]);
+  await expect(
+    client.get<{ value: string }>("SELECT value FROM entries WHERE value = ?", ["saved"]),
+  ).resolves.toEqual({ value: "saved" });
+  await expect(
+    client.get("SELECT value FROM entries WHERE value = ?", ["missing"]),
+  ).resolves.toBeUndefined();
+  expect(client.stats()).toMatchObject({ reads: 3, writes: 2 });
+  expect(store.puts).toHaveLength(2);
+});
+
+it("persists parameterized mutations that return rows through all and get", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store);
+  await create(client);
+
+  await expect(
+    client.all("INSERT INTO entries VALUES (?), (?) RETURNING value", ["first", "second"]),
+  ).resolves.toEqual([{ value: "first" }, { value: "second" }]);
+  await expect(
+    client.get("UPDATE entries SET value = ? WHERE value = ? RETURNING value", [
+      "updated",
+      "first",
+    ]),
+  ).resolves.toEqual({ value: "updated" });
+
+  expect(store.puts).toHaveLength(3);
+  await expectRows(await connect(store), ["second", "updated"]);
+});
+
+it("persists a write PRAGMA and reads it back without another PUT", async () => {
+  const store = new MemoryStore();
+  const client = await connect(store);
+
+  await expect(client.get("PRAGMA user_version = 7")).resolves.toBeUndefined();
+  const replica = await connect(store);
+  await expect(replica.get("PRAGMA user_version")).resolves.toEqual({ user_version: 7 });
+  expect(store.puts).toHaveLength(1);
+});
+
+it.each(["run", "exec"] as const)("replays %s against the conflict winner", async (method) => {
+  const store = new MemoryStore();
+  const winner = await connect(store);
+  await create(winner);
+  const stale = await connect(store);
+  await insert(winner, "winner");
+
+  if (method === "run") {
+    await expect(stale.run("INSERT INTO entries VALUES (?)", ["run"])).resolves.toEqual({
+      changes: 1,
+      lastInsertRowid: 2,
+    });
+  } else {
+    await expect(
+      stale.exec(
+        "INSERT INTO entries VALUES ('exec'); UPDATE entries SET value = 'updated' WHERE value = 'winner'",
+      ),
+    ).resolves.toBeUndefined();
+  }
+
+  expect(stale.stats()).toMatchObject({ conflicts: 1, puts: 2 });
+  await expectRows(
+    await connect(store),
+    method === "run" ? ["run", "winner"] : ["exec", "updated"],
+  );
 });
 
 it.each([new Uint8Array(512), new TextEncoder().encode("SQLite format 3\0".padEnd(512, "x"))])(
@@ -126,7 +201,7 @@ it("rolls back a user error without sending a PUT", async () => {
   const client = await connect(store);
   await create(client);
   await expect(
-    client.write((conn) => {
+    client.transact((conn) => {
       conn.run("INSERT INTO entries VALUES ('phantom')");
       throw new Error("callback failed");
     }),
@@ -141,7 +216,7 @@ it("batches successful siblings and isolates a failed callback", async () => {
   await create(client);
   const result = await Promise.allSettled([
     insert(client, "a"),
-    client.write((conn) => {
+    client.transact((conn) => {
       conn.run("INSERT INTO entries VALUES ('failed')");
       throw new Error("callback failed");
     }),
@@ -164,7 +239,7 @@ it("replays the entire batch including a callback that failed on stale state", a
   });
   await insert(a, "remote");
   await Promise.all([
-    b.write((conn) => {
+    b.transact((conn) => {
       if (!conn.get("SELECT * FROM entries WHERE value = 'remote'"))
         throw new Error("missing prerequisite");
       conn.run("INSERT INTO entries VALUES ('previously failed')");
@@ -347,6 +422,12 @@ it("drains accepted writes on close and rejects subsequent operations", async ()
   putting.release();
   await Promise.all([written, closing]);
   await expectRows(await connect(store), ["pending"]);
+  await expect(client.all("SELECT 1")).rejects.toBeInstanceOf(DatabaseClosedError);
+  await expect(client.get("SELECT 1")).rejects.toBeInstanceOf(DatabaseClosedError);
+  await expect(client.run("INSERT INTO entries VALUES (?)", ["late"])).rejects.toBeInstanceOf(
+    DatabaseClosedError,
+  );
+  await expect(client.exec("DELETE FROM entries")).rejects.toBeInstanceOf(DatabaseClosedError);
 });
 
 it("serves committed rows during a pending PUT and ignores observer errors", async () => {
