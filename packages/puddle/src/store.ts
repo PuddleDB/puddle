@@ -20,7 +20,7 @@ export interface StoredObject {
 
 /** Optional constraints passed to {@link ObjectStore.get}. */
 export interface GetObjectOptions {
-  /** Reject objects larger than `maxBytes` before buffering the full response. */
+  /** Reject objects larger than this byte limit. Omit it or use `Infinity` for an uncapped read. */
   maxBytes?: number;
 }
 
@@ -92,7 +92,7 @@ async function readBoundedBody(
   contentLength: number | undefined,
   maxBytes: number | undefined,
 ): Promise<Uint8Array> {
-  if (maxBytes === undefined) return body.transformToByteArray();
+  if (maxBytes === undefined || maxBytes === Infinity) return body.transformToByteArray();
   if (contentLength !== undefined && contentLength > maxBytes) {
     body.destroy?.();
     throw new DatabaseTooLargeError(contentLength, maxBytes);

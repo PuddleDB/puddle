@@ -186,6 +186,14 @@ Writes are always serialized by the bucket, whether you run one instance or many
 
 If you need high write throughput on a single SQLite database or multi-gigabyte files, consider [Litestream](https://litestream.io/). For large analytical datasets over object storage, consider [DuckDB](https://duckdb.org/). For general operational workloads or high-throughput actors, use a managed relational database, [Cloudflare D1](https://developers.cloudflare.com/d1/), or [Durable Objects](https://developers.cloudflare.com/durable-objects/).
 
+## Database size limits
+
+`maxDatabaseBytes` caps snapshot downloads and uploads at 64 MiB by default. Set it to a positive safe integer in bytes to change the limit, or to `Infinity` to disable the limit and size warnings.
+
+With a finite limit, Puddle warns once per client when a snapshot first reaches `sizeWarningPercent` during open, refresh, or commit. The threshold defaults to `80` and accepts numbers greater than 0 and less than 100. Set `sizeWarningPercent: false` to disable warnings.
+
+The `sizeWarning` event reaches `onEvent` with `byteLength`, `maxDatabaseBytes`, and `percent`, the actual snapshot size as a percentage of the limit. Puddle also logs a warning by default. Set `logSizeWarnings: false` to suppress the console warning while keeping the event.
+
 ## Storage providers
 
 - **S3-compatible (`s3`):** Works with AWS S3, Cloudflare R2, MinIO, and other stores that enforce conditional `PutObject` preconditions (`If-Match` and `If-None-Match`). If you pass your own `@aws-sdk/client-s3` instance, configure `maxAttempts: 1`.
@@ -220,20 +228,22 @@ If you need high write throughput on a single SQLite database or multi-gigabyte 
 
 ### Options
 
-| Option                    | Default        | Description                                                                             |
-| :------------------------ | :------------- | :-------------------------------------------------------------------------------------- |
-| `s3` / `gcs` / `store`    | _(required)_   | S3 config, native GCS config, or custom `ObjectStore` (supply one)                      |
-| `key`                     | _(required)_   | Object key for the SQLite file                                                          |
-| `disk`                    | `false`        | Use temporary local files for SQLite snapshots                                          |
-| `maxStalenessMs`          | `15_000`       | Freshness window in ms (`0` checks on every read; `Infinity` disables automatic checks) |
-| `readMode`                | `"revalidate"` | `"revalidate"` waits for refresh before reading; `"swr"` refreshes in the background    |
-| `maxRetries`              | `5`            | Maximum conflict-replay retries on `412`/`409`                                          |
-| `retryBaseDelayMs`        | `25`           | Base delay in ms for jittered exponential backoff                                       |
-| `groupCommit`             | `true`         | Batch writes queued behind an in-flight upload into a single conditional `PUT`          |
-| `maxDatabaseBytes`        | `67_108_864`   | Maximum snapshot size in bytes (64 MiB) for downloads and uploads                       |
-| `verifyConditionalWrites` | `false`        | Probe conditional-write support on startup using a temporary sibling key                |
-| `initConnection`          | `undefined`    | Runs whenever a local SQLite connection is opened (for pragmas like `foreign_keys`)     |
-| `onEvent`                 | `undefined`    | Observer for `commit`, `refresh`, `conflict`, and `error` events                        |
+| Option                    | Default        | Description                                                                                           |
+| :------------------------ | :------------- | :---------------------------------------------------------------------------------------------------- |
+| `s3` / `gcs` / `store`    | _(required)_   | S3 config, native GCS config, or custom `ObjectStore` (supply one)                                    |
+| `key`                     | _(required)_   | Object key for the SQLite file                                                                        |
+| `disk`                    | `false`        | Use temporary local files for SQLite snapshots                                                        |
+| `maxStalenessMs`          | `15_000`       | Freshness window in ms (`0` checks on every read; `Infinity` disables automatic checks)               |
+| `readMode`                | `"revalidate"` | `"revalidate"` waits for refresh before reading; `"swr"` refreshes in the background                  |
+| `maxRetries`              | `5`            | Maximum conflict-replay retries on `412`/`409`                                                        |
+| `retryBaseDelayMs`        | `25`           | Base delay in ms for jittered exponential backoff                                                     |
+| `groupCommit`             | `true`         | Batch writes queued behind an in-flight upload into a single conditional `PUT`                        |
+| `maxDatabaseBytes`        | `67_108_864`   | Maximum snapshot size in bytes for downloads and uploads. `Infinity` disables the limit and warnings. |
+| `sizeWarningPercent`      | `80`           | Percentage of a finite limit that triggers a warning. `false` disables warnings.                      |
+| `logSizeWarnings`         | `true`         | Log size warnings to the console independently of `onEvent`.                                          |
+| `verifyConditionalWrites` | `false`        | Probe conditional-write support on startup using a temporary sibling key                              |
+| `initConnection`          | `undefined`    | Runs whenever a local SQLite connection is opened (for pragmas like `foreign_keys`)                   |
+| `onEvent`                 | `undefined`    | Observer for `commit`, `refresh`, `conflict`, `sizeWarning`, and `error` events                       |
 
 Set `disk: true` to keep active and staging snapshots in a per-client directory under the OS temp directory. Use `disk: { dir: "/path/to/temp" }` to choose an existing, writable parent directory. `client.close()` removes the per-client directory. The bucket remains the durable store, and each upload and download still buffers the full snapshot.
 
