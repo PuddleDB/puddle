@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmdirSync } from "node:fs";
+import { join } from "node:path";
+import { diskParent, DiskSnapshot } from "./disk.js";
 import type { LocalSqliteConnection, LocalSqliteEngine, RunResult } from "./engine.js";
 import {
   AmbiguousWriteError,
@@ -63,6 +66,8 @@ export type PuddleOptions = (
   key: string;
   /** Runtime SQLite engine (`nodeSqliteEngine` or `bunSqliteEngine`). */
   engine: LocalSqliteEngine;
+  /** Use ephemeral SQLite files. Defaults to false. Supply dir to choose the parent directory. */
+  disk?: boolean | { dir?: string };
   /**
    * Milliseconds before the next read triggers a coalesced `HeadObject` freshness check.
    * Defaults to `15_000`. Use `0` to check on every read, or `Infinity` to disable automatic checks.
@@ -130,7 +135,7 @@ export interface RefreshResult {
 
 type Callback<T> = (conn: LocalSqliteConnection) => T | Promise<T>;
 
-/** Client managing an in-memory SQLite snapshot persisted to object storage via conditional PUTs. */
+/** Client managing a local SQLite snapshot persisted to object storage via conditional PUTs. */
 export interface PuddleClient {
   /** Execute a read-only callback against the latest confirmed local snapshot. */
   read<T>(fn: Callback<T>): Promise<T>;
@@ -166,6 +171,8 @@ type WriteResult = { ok: true; value: unknown } | { ok: false; error: unknown };
 interface Snapshot {
   conn: LocalSqliteConnection;
   bytes: Uint8Array | null;
+  file?: DiskSnapshot;
+  byteLength: number;
   etag: string | null;
   readers: number;
 }
@@ -213,6 +220,10 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
   ) {
     throw new ConfigurationError("Invalid Puddle limits or read mode");
   }
+  const parent = diskParent(options.disk);
+  if (parent && !engine.openFile) {
+    throw new ConfigurationError("The SQLite engine does not support disk backing");
+  }
   const store =
     options.store ??
     (options.s3 ? createS3ObjectStore(options.s3) : createGcsObjectStore(options.gcs!));
@@ -228,7 +239,8 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
   };
   let lastVerifiedAt = 0;
   let needsVerification = false;
-  let current: Snapshot;
+  let current!: Snapshot;
+  let workspace: string | undefined;
   let inFlightRefresh: Promise<RefreshResult> | undefined;
   let flush: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
@@ -243,9 +255,10 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     }
   }
 
-  function closeConnection(conn: LocalSqliteConnection) {
+  function closeSnapshot(conn?: LocalSqliteConnection, file?: DiskSnapshot) {
     try {
-      conn.close();
+      conn?.close();
+      file?.remove();
     } catch (error) {
       emit({ type: "error", operation: "close", error });
     }
@@ -257,7 +270,21 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     }
   }
 
-  function openConnection(bytes: Uint8Array | null): LocalSqliteConnection {
+  function removeWorkspace() {
+    if (!workspace) return;
+    try {
+      rmdirSync(workspace);
+    } catch (error) {
+      emit({ type: "error", operation: "close", error });
+    }
+  }
+
+  function openSnapshot(
+    bytes: Uint8Array | null,
+    etag: string | null,
+    source?: Snapshot,
+  ): Snapshot {
+    const byteLength = source?.byteLength ?? bytes?.byteLength ?? 0;
     let conn: LocalSqliteConnection | undefined;
     if (bytes) {
       checkSize(bytes);
@@ -267,28 +294,27 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
       ) {
         throw new InvalidDatabaseError();
       }
-      try {
-        conn = engine.open(bytes);
-        conn.get("SELECT name FROM sqlite_schema LIMIT 1");
-      } catch (error) {
-        if (conn) closeConnection(conn);
-        throw new InvalidDatabaseError({ cause: error });
-      }
-    } else {
-      conn = engine.open(null);
     }
+    const file = workspace ? new DiskSnapshot(workspace) : undefined;
     try {
+      file?.seed(bytes, source?.etag != null ? source.file : undefined);
+      try {
+        conn = file ? engine.openFile!(file.path) : engine.open(bytes);
+        if (bytes) conn.get("SELECT name FROM sqlite_schema LIMIT 1");
+      } catch (error) {
+        if (bytes) throw new InvalidDatabaseError({ cause: error });
+        throw error;
+      }
       initConnection?.(conn);
+      return { conn, bytes: file ? null : bytes, file, byteLength, etag, readers: 0 };
     } catch (error) {
-      closeConnection(conn);
+      closeSnapshot(conn, file);
       throw error;
     }
-    return conn;
   }
 
   function snapshot(object: StoredObject | null): Snapshot {
-    const bytes = object?.body ?? null;
-    return { conn: openConnection(bytes), bytes, etag: object?.etag ?? null, readers: 0 };
+    return openSnapshot(object?.body ?? null, object?.etag ?? null);
   }
 
   function verified() {
@@ -299,7 +325,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
   function replace(next: Snapshot) {
     const previous = current;
     current = next;
-    if (previous.readers === 0) closeConnection(previous.conn);
+    if (previous.readers === 0) closeSnapshot(previous.conn, previous.file);
   }
 
   function getObject() {
@@ -308,12 +334,15 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
   }
 
   try {
+    if (parent) workspace = mkdtempSync(join(parent, "puddle-"));
     if (options.verifyConditionalWrites) {
       await verifyStoreConditionalWrites(store, `${key}.cas-probe-${randomUUID()}`);
     }
     current = snapshot(await getObject());
     verified();
   } catch (error) {
+    if (current) closeSnapshot(current.conn, current.file);
+    removeWorkspace();
     if (!options.store) await store.close?.();
     throw error;
   }
@@ -329,7 +358,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
       emit({
         type: "refresh",
         etag: current.etag,
-        byteLength: current.bytes?.byteLength ?? 0,
+        byteLength: current.byteLength,
         changed: false,
         durationMs: Math.max(0, now() - startedAt),
       });
@@ -344,7 +373,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
       emit({
         type: "refresh",
         etag: current.etag,
-        byteLength: current.bytes?.byteLength ?? 0,
+        byteLength: current.byteLength,
         changed: false,
         durationMs: Math.max(0, now() - startedAt),
       });
@@ -355,7 +384,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     emit({
       type: "refresh",
       etag: current.etag,
-      byteLength: current.bytes?.byteLength ?? 0,
+      byteLength: current.byteLength,
       changed: true,
       durationMs: Math.max(0, now() - startedAt),
     });
@@ -390,7 +419,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
       return await fn(reading.conn);
     } finally {
       reading.readers--;
-      if (reading !== current && reading.readers === 0) closeConnection(reading.conn);
+      if (reading !== current && reading.readers === 0) closeSnapshot(reading.conn, reading.file);
     }
   }
 
@@ -419,10 +448,19 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
   async function commitBatch(batch: PendingWrite[]) {
     const startedAt = now();
     for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
-      let conn: LocalSqliteConnection | undefined = openConnection(current.bytes);
+      const staging = openSnapshot(current.bytes, current.etag, current);
+      let promoted = false;
+
+      function promote(bytes: Uint8Array, etag: string) {
+        staging.bytes = staging.file ? null : bytes;
+        staging.byteLength = bytes.byteLength;
+        staging.etag = etag;
+        replace(staging);
+        promoted = true;
+      }
       try {
         const results: WriteResult[] = [];
-        for (const item of batch) results.push(await applyWrite(conn, item));
+        for (const item of batch) results.push(await applyWrite(staging.conn, item));
         const succeeded = results.filter((result) => result.ok).length;
         if (succeeded === 0) {
           settle(batch, results);
@@ -432,7 +470,9 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
         let uploading = false;
         let uploadedBytes: Uint8Array | undefined;
         try {
-          const bytes = conn.serialize();
+          const bytes = staging.file
+            ? staging.file.export(staging.conn, maxDatabaseBytes)
+            : staging.conn.serialize();
           checkSize(bytes);
           uploadedBytes = bytes;
           counts.puts++;
@@ -440,8 +480,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
           const condition =
             current.etag === null ? ({ ifNoneMatch: "*" } as const) : { ifMatch: current.etag };
           const { etag } = await store.put(key, bytes, condition);
-          replace({ conn, bytes, etag, readers: 0 });
-          conn = undefined;
+          promote(bytes, etag);
           verified();
           settle(batch, results);
           emit({
@@ -456,7 +495,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
         } catch (error) {
           if (!(error instanceof ConflictError) || !uploading) {
             let finalError: unknown = error;
-            if (uploading && uploadedBytes && conn) {
+            if (uploading && uploadedBytes && !promoted) {
               try {
                 counts.heads++;
                 const remote = await store.head(key);
@@ -467,8 +506,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
                   const latest = await getObject();
                   if (latest && bytesEqual(latest.body, uploadedBytes)) {
                     // The remote object holds our exact snapshot: promote and resolve cleanly.
-                    replace({ conn, bytes: uploadedBytes, etag: latest.etag, readers: 0 });
-                    conn = undefined;
+                    promote(uploadedBytes, latest.etag);
                     verified();
                     settle(batch, results);
                     emit({
@@ -497,9 +535,8 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
               }
             }
             counts.rollbacks++;
-            const { bytes, etag } = current;
             try {
-              replace({ bytes, etag, conn: openConnection(bytes), readers: 0 });
+              replace(openSnapshot(current.bytes, current.etag, current));
             } finally {
               settle(batch, results, { error: finalError });
               emit({ type: "error", operation: "write", error: finalError });
@@ -521,7 +558,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
           }
         }
       } finally {
-        if (conn) closeConnection(conn);
+        if (!promoted) closeSnapshot(staging.conn, staging.file);
       }
       await sleep(random() * Math.min(2 ** (attempt - 1) * retryBaseDelayMs, 2_147_483_647));
     }
@@ -586,13 +623,14 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     stats: () => ({
       ...counts,
       etag: current.etag,
-      byteLength: current.bytes?.byteLength ?? 0,
+      byteLength: current.byteLength,
       lastVerifiedAt,
     }),
     close() {
       closing ??= Promise.resolve().then(async () => {
         await Promise.allSettled([flush, inFlightRefresh, ...pendingReads]);
-        closeConnection(current.conn);
+        closeSnapshot(current.conn, current.file);
+        removeWorkspace();
         if (!options.store) await store.close?.();
       });
       return closing;

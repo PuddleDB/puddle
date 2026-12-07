@@ -160,7 +160,7 @@ Each sequential `run(sql, params)` or `exec(sql)` commits one snapshot upload. U
 Puddle is a thin wrapper over SQLite in Node and Bun that coordinates reading from and saving back to a SQLite file in your bucket. Using the native compare-and-swap primitives of S3 and GCS, it prevents concurrent writes from overwriting each other and replays the transaction against the latest file if two writers collide.
 
 ```text
-Boot   ──► GET key ──► open in-memory SQLite DB
+Boot   ──► GET key ──► open local SQLite DB
 
 Read   ──► within maxStalenessMs?
              ├─ yes ──► query local snapshot (0 network calls)
@@ -174,11 +174,11 @@ Write  ──► run on staging DB ──► serialize ──► conditional PUT
 
 ## Tradeoffs
 
-Puddle scales horizontally across keys (thousands of small, isolated databases) rather than vertically inside one key. Because each client holds its database in memory and uploads the full file on commit, each individual database file works best when it stays small and has low write concurrency.
+Puddle scales horizontally across keys (thousands of small, isolated databases) rather than vertically inside one key. Because each commit uploads the full file, each individual database file works best when it stays small and has low write concurrency.
 
 Writes are always serialized by the bucket, whether you run one instance or many. Read freshness is tunable depending on your workload:
 
-- **Single client:** Reads stay local in memory with zero network calls and full consistency.
+- **Single client:** Reads stay local with zero network calls and full consistency.
 - **Multiple clients with bounded staleness or SWR:** Reads stay fast and local across replicas or during rolling deployments, while refreshes keep each instance within your freshness window.
 - **Multiple clients with fresh reads:** Set `maxStalenessMs: 0` to check the bucket before every read, trading an extra `HEAD` request for cross-replica read-after-write consistency.
 
@@ -221,6 +221,7 @@ If you need high write throughput on a single SQLite database or multi-gigabyte 
 | :------------------------ | :------------- | :-------------------------------------------------------------------------------------- |
 | `s3` / `gcs` / `store`    | _(required)_   | S3 config, native GCS config, or custom `ObjectStore` (supply one)                      |
 | `key`                     | _(required)_   | Object key for the SQLite file                                                          |
+| `disk`                    | `false`        | Use temporary local files for SQLite snapshots                                          |
 | `maxStalenessMs`          | `15_000`       | Freshness window in ms (`0` checks on every read; `Infinity` disables automatic checks) |
 | `readMode`                | `"revalidate"` | `"revalidate"` waits for refresh before reading; `"swr"` refreshes in the background    |
 | `maxRetries`              | `5`            | Maximum conflict-replay retries on `412`/`409`                                          |
@@ -230,6 +231,8 @@ If you need high write throughput on a single SQLite database or multi-gigabyte 
 | `verifyConditionalWrites` | `false`        | Probe conditional-write support on startup using a temporary sibling key                |
 | `initConnection`          | `undefined`    | Runs whenever a local SQLite connection is opened (for pragmas like `foreign_keys`)     |
 | `onEvent`                 | `undefined`    | Observer for `commit`, `refresh`, `conflict`, and `error` events                        |
+
+Set `disk: true` to keep active and staging snapshots in a per-client directory under the OS temp directory. Use `disk: { dir: "/path/to/temp" }` to choose an existing, writable parent directory. `client.close()` removes the per-client directory. The bucket remains the durable store, and each upload and download still buffers the full snapshot.
 
 ### Errors
 
@@ -253,7 +256,7 @@ Every write runs inside a SQLite transaction on a staging copy and uploads with 
 
 ### How big can a database be?
 
-The default cap is 64 MiB (`maxDatabaseBytes`) for both downloads and uploads. Because each client holds the database in memory and writes the full file on commit, individual database files work best in the kilobytes to low tens of megabytes. If your total dataset is larger, shard across keys (such as one database per agent, workspace, or tenant) so each file stays small while total bucket storage remains unbounded.
+The default cap is 64 MiB (`maxDatabaseBytes`) for both downloads and uploads. Because each commit uploads the full file, individual database files work best in the kilobytes to low tens of megabytes. If your total dataset is larger, shard across keys (such as one database per agent, workspace, or tenant) so each file stays small while total bucket storage remains unbounded.
 
 ### How do backups and recovery work?
 

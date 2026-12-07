@@ -2,7 +2,7 @@ import type { DrizzleConfig } from "drizzle-orm";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { openPuddle, type PuddleClient, type RuntimePuddleOptions } from "./core.js";
 import type { PuddleDatabase } from "./drizzle.js";
-import type { LocalSqliteEngine } from "./engine.js";
+import type { LocalSqliteConnection, LocalSqliteEngine } from "./engine.js";
 import { ConfigurationError } from "./errors.js";
 
 // Older @types/node 24.x releases omit serialize/deserialize added in Node 24.16.
@@ -17,41 +17,53 @@ type SerializableDatabaseSync = DatabaseSync & {
  */
 export const nodeSqliteEngine: LocalSqliteEngine = {
   open(bytes) {
-    const db = new DatabaseSync(":memory:") as SerializableDatabaseSync;
-    if (typeof db.serialize !== "function" || typeof db.deserialize !== "function") {
-      db.close();
-      throw new ConfigurationError(
-        "node:sqlite serialize() and deserialize() require Node.js 24.16 or later",
-      );
-    }
-    const serialize = db.serialize.bind(db);
+    const db = openDatabase(":memory:");
     try {
-      if (bytes) db.deserialize(bytes);
+      if (bytes) db.deserialize!(bytes);
     } catch (error) {
       db.close();
       throw error;
     }
-    function statement(sql: string, arrayMode = false) {
-      const stmt = db.prepare(sql);
-      stmt.setReturnArrays(arrayMode);
-      return stmt;
-    }
-    return {
-      exec: (sql) => db.exec(sql),
-      run: (sql, params = []) => {
-        const result = db.prepare(sql).run(...(params as SQLInputValue[]));
-        return { changes: Number(result.changes), lastInsertRowid: result.lastInsertRowid };
-      },
-      all: (sql, params = [], arrayMode) =>
-        statement(sql, arrayMode).all(...(params as SQLInputValue[])),
-      get: (sql, params = [], arrayMode) =>
-        statement(sql, arrayMode).get(...(params as SQLInputValue[])),
-      serialize: () => serialize(),
-      isInTransaction: () => db.isTransaction,
-      close: () => db.close(),
-    };
+    return wrapConnection(db);
+  },
+  openFile(path) {
+    return wrapConnection(openDatabase(path));
   },
 };
+
+function openDatabase(path: string): SerializableDatabaseSync {
+  const db = new DatabaseSync(path) as SerializableDatabaseSync;
+  if (typeof db.serialize !== "function" || typeof db.deserialize !== "function") {
+    db.close();
+    throw new ConfigurationError(
+      "node:sqlite serialize() and deserialize() require Node.js 24.16 or later",
+    );
+  }
+  return db;
+}
+
+function wrapConnection(db: SerializableDatabaseSync): LocalSqliteConnection {
+  const serialize = db.serialize!.bind(db);
+  function statement(sql: string, arrayMode = false) {
+    const stmt = db.prepare(sql);
+    stmt.setReturnArrays(arrayMode);
+    return stmt;
+  }
+  return {
+    exec: (sql) => db.exec(sql),
+    run: (sql, params = []) => {
+      const result = db.prepare(sql).run(...(params as SQLInputValue[]));
+      return { changes: Number(result.changes), lastInsertRowid: result.lastInsertRowid };
+    },
+    all: (sql, params = [], arrayMode) =>
+      statement(sql, arrayMode).all(...(params as SQLInputValue[])),
+    get: (sql, params = [], arrayMode) =>
+      statement(sql, arrayMode).get(...(params as SQLInputValue[])),
+    serialize: () => serialize(),
+    isInTransaction: () => db.isTransaction,
+    close: () => db.close(),
+  };
+}
 
 /** Open a {@link PuddleClient} using Node's built-in `node:sqlite` engine. */
 export function open(options: RuntimePuddleOptions): Promise<PuddleClient> {
