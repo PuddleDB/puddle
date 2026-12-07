@@ -36,7 +36,7 @@ try {
   }
 
   const consumerDevDeps = {};
-  for (const dep of ["drizzle-orm", "@types/node", "@types/bun"]) {
+  for (const dep of ["drizzle-orm", "@types/node", "@types/bun", "@types/better-sqlite3"]) {
     if (current.devDependencies?.[dep]) {
       consumerDevDeps[dep] = current.devDependencies[dep];
     }
@@ -69,9 +69,7 @@ try {
   );
   run(process.execPath, [mjsFile]);
 
-  const tsEntries = exportEntries
-    .filter(([key]) => key !== "./better-sqlite3")
-    .map(([key]) => current.name + (key === "." ? "" : key.slice(1)));
+  const tsEntries = exportEntries.map(([key]) => current.name + (key === "." ? "" : key.slice(1)));
   const mtsFile = join(temp, "consumer.mts");
   writeFileSync(
     mtsFile,

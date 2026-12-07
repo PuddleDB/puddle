@@ -49,7 +49,7 @@ export interface GcsObjectStoreConfig {
 }
 
 function httpUrl(value: string, name: string): URL {
-  const url = URL.parse(value);
+  const url = URL.canParse(value) ? new URL(value) : null;
   if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) {
     throw new ConfigurationError(`${name} must be an HTTP(S) URL`);
   }
