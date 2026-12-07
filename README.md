@@ -1,3 +1,7 @@
+<p>
+  <img src="https://puddledb.dev/assets/readme-logo.png" alt="Puddle" width="120" height="120" />
+</p>
+
 # Puddle
 
 Little SQLite databases in your bucket.
