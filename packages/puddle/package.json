@@ -49,6 +49,10 @@
       "types": "./dist/drizzle.d.ts",
       "default": "./dist/drizzle.js"
     },
+    "./drizzle/migrator": {
+      "types": "./dist/drizzle-migrator.d.ts",
+      "default": "./dist/drizzle-migrator.js"
+    },
     "./better-sqlite3": {
       "types": "./dist/better-sqlite3.d.ts",
       "default": "./dist/better-sqlite3.js"
