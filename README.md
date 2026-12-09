@@ -12,12 +12,12 @@ Skip persistent disks, sidecar daemons, connection pools, and always-on infrastr
 
 ## Why Puddle
 
-- **Free-flowing SQLite:** Run real SQLite on your own bucket at raw object storage prices, with no vendor lock-in, no proprietary query or row limits, and no per-row billing. Standard SQLite in, standard SQLite out, so you can move anywhere later.
+- **Free-flowing SQLite:** Run real SQLite on your own bucket at raw object storage prices, with no vendor lock-in, no proprietary query or row limits, and no per-row billing. Migrate later by taking your `.db` file with you.
 - **Thousands of tenants, no leaks:** Bring the sharded SQLite pattern popularised by Cloudflare D1, Durable Objects, and Turso to whatever compute and bucket you choose.
 - **Instant databases on tap:** New databases are created on first write with no provisioning step. Point Puddle at a bucket and open isolated databases on demand, while idle ones clear out of memory automatically.
 - **Safe concurrent writes:** Colliding writers never overwrite each other. Puddle commits through native S3 and GCS conditional writes and replays conflicts automatically, giving you safe transactions straight against object storage with no coordinator to run.
 - **Fast local reads:** Puddle keeps a local copy of the SQLite file so queries run in-process. By default, reads check for remote updates so multiple clients stay consistent; opt into bounded staleness, stale-while-revalidate (SWR), or exclusive-owner mode for 100% local, zero-network reads.
-- **Built-in forks and backups:** Copy an object to fork or back up a database, or download any snapshot and open it in `sqlite3`. Because every database is a plain `.db` file, your bucket handles it out of the box.
+- **Built-in forks and backups:** Copy an object to fork or back up a database, or download to inspect locally with `sqlite3`. Because every database is a plain `.db` file, your bucket handles it out of the box.
 
 ## Use Puddle to build
 
