@@ -255,6 +255,7 @@ it("reuses one owned S3 store and closes it only on shutdown", async () => {
   const bucket = setup({
     s3: { bucket: "snapshots", region: "us-east-1" },
     maxClients: 1,
+    maxStalenessMs: Infinity,
     onBucketEvent(event) {
       events.push(event.type);
       throw new Error("observer failed");

@@ -41,9 +41,9 @@ it("creates the first object conditionally and boots another client from its sna
   await expectRows(await connect(store), ["saved"]);
 });
 
-it("reads parameterized queries from the snapshot without uploading", async () => {
+it("checks freshness by default on each parameterized read without uploading", async () => {
   const store = new MemoryStore();
-  const client = await connect(store);
+  const client = await connect(store, { now: () => 42 });
   await create(client);
   await insert(client, "saved");
 
@@ -56,6 +56,7 @@ it("reads parameterized queries from the snapshot without uploading", async () =
   await expect(
     client.get("SELECT value FROM entries WHERE value = ?", ["missing"]),
   ).resolves.toBeUndefined();
+  expect(store.heads).toBe(3);
   expect(client.stats()).toMatchObject({ reads: 3, writes: 2 });
   expect(store.puts).toHaveLength(2);
 });
@@ -165,8 +166,8 @@ it("rolls back a failed upload when remote ETag is unchanged", async () => {
     throw new Error("HTTP 500");
   };
   await expect(insert(client, "phantom")).rejects.toThrow("HTTP 500");
-  await expectRows(client, []);
   expect(store.heads).toBe(1);
+  await expectRows(client, []);
 });
 
 it("reconciles and resolves a successful PUT whose response was lost", async () => {
@@ -177,13 +178,13 @@ it("reconciles and resolves a successful PUT whose response was lost", async () 
     throw new Error("timeout");
   };
   await expect(insert(client, "durable")).resolves.toMatchObject({ changes: 1 });
-  await expectRows(client, ["durable"]);
   expect(client.stats()).toMatchObject({ heads: 1, gets: 2, lastVerifiedAt: 42 });
+  await expectRows(client, ["durable"]);
 });
 
 it("throws AmbiguousWriteError and forces verification when reconciliation cannot reach S3", async () => {
   const store = new MemoryStore();
-  const client = await connect(store, { now: () => 42 });
+  const client = await connect(store, { now: () => 42, maxStalenessMs: 10 });
   await create(client);
   store.afterPut = () => {
     throw new Error("timeout");

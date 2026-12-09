@@ -77,7 +77,7 @@ export type PuddleOptions = (
   disk?: boolean | { dir?: string };
   /**
    * Milliseconds before the next read triggers a coalesced `HeadObject` freshness check.
-   * Defaults to `15_000`. Use `0` to check on every read, or `Infinity` to disable automatic checks.
+   * Defaults to `0`, which checks on every read. Use `Infinity` to disable automatic checks.
    */
   maxStalenessMs?: number;
   /**
@@ -214,7 +214,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     now = Date.now,
     random = Math.random,
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    maxStalenessMs = 15_000,
+    maxStalenessMs = 0,
     readMode = "revalidate",
     maxRetries = 5,
     retryBaseDelayMs = 25,
