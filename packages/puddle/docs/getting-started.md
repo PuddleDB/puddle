@@ -153,6 +153,6 @@ If another writer updates the database object before your conditional upload lan
 ## Next steps
 
 - Manage many isolated databases in one bucket with [Sharding and buckets](./sharding-and-buckets.md).
-- Configure S3, Cloudflare R2, MinIO, or Google Cloud Storage in [Storage providers](./storage-providers.md).
+- Configure S3, Cloudflare R2, or Google Cloud Storage in [Storage providers](./storage-providers.md).
 - Read how conditional writes, read freshness, and workload limits work in [Architecture and tradeoffs](./architecture.md).
 - Look up every method, option, event, and error code in the [API reference](./api-reference.md).

@@ -4,7 +4,7 @@ Puddle persists each database as a standard SQLite 3 file in an object storage b
 
 ## S3-compatible stores (`s3`)
 
-Pass `s3` to connect to AWS S3, Cloudflare R2, MinIO, or any S3-compatible store that enforces conditional `PutObject` preconditions (`If-Match` and `If-None-Match`).
+Pass `s3` to connect to AWS S3, Cloudflare R2, or any S3-compatible store that enforces conditional `PutObject` preconditions (`If-Match` and `If-None-Match`).
 
 ```ts
 import { open } from "@puddledb/puddle/node";
@@ -21,7 +21,7 @@ const client = await open({
 
 ### Cloudflare R2 and custom endpoints
 
-For Cloudflare R2, use `region: "auto"` with your account endpoint. For MinIO or local S3 emulators, also set `forcePathStyle: true`:
+For Cloudflare R2, use `region: "auto"` with your account endpoint. For local S3 emulators or endpoints that require path-style URLs, also set `forcePathStyle: true`:
 
 ```ts
 const client = await open({
