@@ -42,7 +42,7 @@ export interface S3ObjectStoreConfig {
   bucket: string;
   /** AWS region (for example `"us-east-1"`). */
   region?: string;
-  /** Optional custom endpoint URL for S3-compatible stores such as R2 or MinIO. */
+  /** Optional custom endpoint URL for S3-compatible stores such as Cloudflare R2. */
   endpoint?: string;
   /** Optional key prefix prepended to object keys. */
   prefix?: string;

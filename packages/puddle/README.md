@@ -25,7 +25,7 @@ Skip persistent disks, sidecar daemons, connection pools, and always-on infrastr
 npm install @puddledb/puddle
 ```
 
-Works with Node.js, Bun, and Drizzle ORM across AWS S3, Google Cloud Storage, Cloudflare R2, and MinIO. See [Getting started](./docs/getting-started.md) for runtime entry points and provider setup.
+Works with Node.js, Bun, and Drizzle ORM across AWS S3, Google Cloud Storage, and Cloudflare R2. See [Getting started](./docs/getting-started.md) for runtime entry points and provider setup.
 
 ## Quickstart
 
@@ -108,7 +108,7 @@ Idle databases pay only raw object storage and warm local reads carry zero per-r
 | :----------------------------------------------------- | :-------------------------------------------------------------------------------------------- |
 | [Getting started](./docs/getting-started.md)           | Installation, runtime setup (Node.js, Bun, Drizzle ORM), queries, and transactions            |
 | [Sharding and buckets](./docs/sharding-and-buckets.md) | Opening isolated databases on demand, Drizzle integration, lazy migrations, and memory limits |
-| [Storage providers](./docs/storage-providers.md)       | AWS S3, Cloudflare R2, MinIO, Google Cloud Storage, custom stores, forking, and backups       |
+| [Storage providers](./docs/storage-providers.md)       | AWS S3, Cloudflare R2, Google Cloud Storage, custom stores, forking, and backups              |
 | [Architecture and tradeoffs](./docs/architecture.md)   | Snapshot lifecycle, conflict replay, read freshness, cost, size limits, and workload fit      |
 | [API reference](./docs/api-reference.md)               | Complete reference for entry points, clients, buckets, options, events, and errors            |
 
