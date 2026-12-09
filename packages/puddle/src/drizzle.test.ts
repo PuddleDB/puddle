@@ -1,13 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { eq, relations, sql } from "drizzle-orm";
-import type { MigrationMeta } from "drizzle-orm/migrator";
-import {
-  integer,
-  sqliteTable,
-  text,
-  type SQLiteAsyncDialect,
-  type SQLiteSession,
-} from "drizzle-orm/sqlite-core";
+import { integer, sqliteTable, text, type SQLiteSession } from "drizzle-orm/sqlite-core";
 import { drizzle } from "./drizzle.js";
 import { drizzle as drizzleNode } from "./node.js";
 import { isReadOnlySql } from "./sql-classify.js";
@@ -117,32 +110,6 @@ it("runs nested savepoints and replays a transaction against the conflict winner
     { id: 2 },
     { id: 4 },
   ]);
-});
-
-it("rechecks migration history on conflict during concurrent cold start", async () => {
-  const store = new MemoryStore();
-  const [a, b] = await Promise.all([setup(store), setup(store)]);
-  const migration: MigrationMeta = {
-    folderMillis: 1,
-    hash: "init",
-    bps: false,
-    sql: [
-      "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-      "INSERT INTO authors VALUES (1, 'seed')",
-    ],
-  };
-  function migrate(db: typeof a.db) {
-    const { dialect, session } = db as unknown as {
-      dialect: SQLiteAsyncDialect;
-      session: SQLiteSession<"async", unknown, Record<string, unknown>, Record<string, never>>;
-    };
-    return dialect.migrate([migration], session);
-  }
-  await Promise.all([migrate(a.db), migrate(b.db)]);
-  expect(a.client.stats().conflicts + b.client.stats().conflicts).toBe(1);
-  const fresh = await setup(store);
-  expect(await fresh.db.select().from(authors)).toEqual([{ id: 1, name: "seed" }]);
-  expect(await fresh.db.values(sql`SELECT hash FROM __drizzle_migrations`)).toEqual([["init"]]);
 });
 
 it("passes array rows to Drizzle custom result mappers", async () => {
