@@ -4,15 +4,136 @@
 
 # Puddle
 
-Little SQLite databases in your bucket.
+**Little databases for your bucket.**
 
-Puddle is a database persistence layer that puts SQLite directly onto standard cloud storage buckets like S3 or Google Cloud Storage.
+Skip persistent disks, connection pools, and always-on infrastructure with real SQLite persisted directly to S3, GCS, or R2.
 
-It pairs naturally with serverless runtimes like Cloud Run and AWS Lambda, letting you run stateful services that scale to zero without provisioning persistent disks or always-on databases. There are no connection pools to manage. Because each database is a single file in a bucket, you can run one database for a small service or shard into thousands of isolated databases per agent, workspace, or tenant, like a lightweight, bucket-backed alternative to Durable Objects.
+[puddledb.dev](https://puddledb.dev) · [Getting started](./packages/puddle/docs/getting-started.md) · [Sharding & buckets](./packages/puddle/docs/sharding-and-buckets.md) · [Architecture](./packages/puddle/docs/architecture.md) · [API reference](./packages/puddle/docs/api-reference.md)
 
-Choose Puddle for simple SQLite workloads that fit in database files stored in a bucket.
+## Why Puddle
 
-> Built by the team behind [protos.rip](https://protos.rip) for diskless deployments of [Protorip Registry Server](https://github.com/Protorip/registry-server).
+- **Free-flowing SQLite:** Run real SQLite on standard object storage with no hosted service lock-in, no row-size limits, no query complexity caps, and no per-row pricing.
+- **Thousands of tenants, no leaks:** Bring the sharded SQLite pattern popularised by Cloudflare D1, Durable Objects, and Turso to whatever compute and bucket you choose.
+- **Instant databases on tap:** New databases are created on first write with no provisioning step. Point Puddle at a bucket and open isolated databases by key on demand, while idle ones clear out of memory automatically.
+- **Safe concurrent writes:** Colliding writers never overwrite each other. Puddle commits through native S3 and GCS conditional writes and replays conflicts automatically, giving you safe transactions straight against object storage with no coordinator to run.
+- **Fast local reads:** Puddle downloads the SQLite file locally so reads execute in-process. By default, reads check for remote updates so multiple clients stay consistent; opt into bounded staleness, stale-while-revalidate (SWR), or exclusive-owner mode for zero-network reads.
+- **Free forks and rollback:** Copy an object to fork a database, turn on Object Versioning for instant rollback, or download any snapshot and open it in `sqlite3`. Because every database is just a plain `.db` file in your bucket, standard storage tools do the work for free.
+
+## Use Puddle to build
+
+| Use case                   | Example key        | Fit                                                                                                                                                                                                 |
+| :------------------------- | :----------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Durable AI agent state** | `agents/run-84.db` | Keep each agent, run, or session in its own SQLite file. When one node drives an agent at a time, reads stay hot locally, idle agents cost pennies, and copying a key branches checkpoints cleanly. |
+| **Per-tenant workspaces**  | `tenants/acme.db`  | Give every customer, project, or sandbox its own isolated SQLite file in your own bucket. IAM and data residency stay under your control, and export or deletion is one object operation.           |
+| **Low-traffic services**   | `registry.db`      | Back registries, webhooks, admin tools, or scheduled jobs with a single file. Durable SQL that scales to zero on Cloud Run or AWS Lambda without operating an always-on database server.            |
+
+## Quickstart
+
+```sh
+npm install @puddledb/puddle
+```
+
+Works with Node.js, Bun, and Drizzle ORM across AWS S3, Google Cloud Storage, Cloudflare R2, and MinIO. See [Getting started](./packages/puddle/docs/getting-started.md) for runtime entry points and provider setup.
+
+### Single database
+
+Open a single SQLite file directly against your bucket for a standalone service or tool.
+
+```ts
+import { open } from "@puddledb/puddle/node";
+
+const db = await open({
+  s3: { bucket: "my-app", region: "us-east-1" },
+  key: "app.db",
+});
+
+await db.run("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)");
+await db.run("INSERT OR REPLACE INTO kv VALUES (?, ?)", ["env", "prod"]);
+
+const row = await db.get<{ value: string }>("SELECT value FROM kv WHERE key = ?", ["env"]);
+await db.close();
+```
+
+### With Drizzle
+
+Port to Puddle with the Drizzle adapter. Your existing Drizzle schemas, queries, transactions, and migrations work out of the box.
+
+```ts
+import { drizzle } from "@puddledb/puddle/node";
+import { notes, schema } from "./schema";
+
+const { db, close } = await drizzle(
+  {
+    s3: { bucket: "my-bucket", region: "us-east-1" },
+    key: "app.db",
+  },
+  { schema },
+);
+
+const rows = await db.select().from(notes).limit(10);
+await close();
+```
+
+### Databases on tap
+
+Point Puddle at a bucket to address isolated databases by key from the same code. New databases are created on first write with no provisioning step, and idle ones clear out of memory automatically.
+
+```ts
+import { createBucket } from "@puddledb/puddle/node";
+
+const bucket = createBucket({
+  s3: { bucket: "my-chats", region: "us-east-1" },
+});
+
+const key = `chats/${chatId}.db`;
+await bucket.transact(key, (conn) => {
+  conn.exec(
+    "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL)",
+  );
+  conn.run("INSERT INTO messages (author, body, created_at) VALUES (?, ?, ?)", [
+    author,
+    body,
+    Date.now(),
+  ]);
+});
+
+const messages = await bucket.read(key, (conn) =>
+  conn.all("SELECT author, body FROM messages ORDER BY created_at"),
+);
+```
+
+## How it works
+
+Puddle keeps a local SQLite snapshot in sync with a single file in your bucket. Reads check for remote updates by default so multiple clients stay consistent (or serve straight from the local snapshot when you opt into cached reads), and writes run inside a SQLite transaction on a staging copy before committing through a conditional write:
+
+```text
+puddle.db  ──►  conditional PUT  ──►  200 OK (swap local snapshot)
+                  └─ 412/409 conflict  ──►  fetch latest + replay transaction
+```
+
+Keep write transactions deterministic and free of external side effects, because conflicts replay them against the latest snapshot.
+
+## Limitations
+
+Puddle uploads the full SQLite file on every committed write and downloads the full file on cold open or remote change. That keeps the library simple and lets standard buckets handle durability and versioning, but it defines a clear ceiling: Puddle scales horizontally across keys, not vertically inside one busy database.
+
+Keep individual database files small with low write contention per key. When a workload grows beyond those bounds, consider another tool:
+
+- **Large single-file SQLite databases:** Consider [Litestream](https://litestream.io/) with streaming WAL replication on a persistent disk, or a managed relational database.
+- **Frequent concurrent writes on one database:** Consider a managed relational database (PostgreSQL, MySQL), [Cloudflare D1](https://developers.cloudflare.com/d1/), or [Cloudflare Durable Objects](https://developers.cloudflare.com/durable-objects/).
+- **Large analytical datasets over object storage:** Consider [DuckDB](https://duckdb.org/).
+
+See [Architecture and tradeoffs](./packages/puddle/docs/architecture.md) for read freshness modes, local disk snapshots, size limits, and backup setup.
+
+## Documentation
+
+| Guide                                                                  | Topics                                                                                     |
+| :--------------------------------------------------------------------- | :----------------------------------------------------------------------------------------- |
+| [Getting started](./packages/puddle/docs/getting-started.md)           | Installation, runtime setup (Node.js, Bun, Drizzle ORM), queries, and transactions         |
+| [Sharding and buckets](./packages/puddle/docs/sharding-and-buckets.md) | Opening databases by key, Drizzle integration, lazy migrations, and memory limits          |
+| [Storage providers](./packages/puddle/docs/storage-providers.md)       | AWS S3, Cloudflare R2, MinIO, Google Cloud Storage, custom stores, forking, and versioning |
+| [Architecture and tradeoffs](./packages/puddle/docs/architecture.md)   | Snapshot lifecycle, conflict replay, read freshness, size limits, and workload fit         |
+| [API reference](./packages/puddle/docs/api-reference.md)               | Complete reference for entry points, clients, buckets, options, events, and errors         |
 
 ## Packages
 
@@ -20,222 +141,8 @@ Choose Puddle for simple SQLite workloads that fit in database files stored in a
 | :-------------------------------------- | :---------------------------------------------------------------------------------------------------------------- |
 | [`@puddledb/puddle`](./packages/puddle) | Core SQLite persistence driver for S3-compatible and Google Cloud Storage buckets (Node.js, Bun, and Drizzle ORM) |
 
-## Patterns
-
-Puddle fits two main shapes:
-
-- **One database per entity (sharded):** Give each AI agent, session, workspace, or tenant its own key (such as `agents/<id>.db` or `workspaces/<id>.db`). Sharding keeps each database small (kilobytes to a few megabytes) and removes write contention between entities. Idle databases cost only object storage, and each entity stays isolated in a standard `.sqlite` file that you can export, inspect with `sqlite3`, or delete with a single object delete.
-- **One database per service:** Back a stateless service, internal tool, or self-hosted server on Cloud Run, AWS Lambda, ECS Fargate, or Kubernetes without attached disks or an always-on database server.
-
-Because every committed state is a plain SQLite file in object storage, standard bucket operations work directly on your databases:
-
-- **Forking and branching:** Copy an object key (`CopyObject` on S3 or object copy on GCS) to clone an agent checkpoint, workspace, or preview database.
-- **Point-in-time recovery:** Enable Object Versioning with a noncurrent-version lifecycle rule (for example 14 to 30 days) to roll back any database to an earlier committed transaction.
-
-## Quickstart
-
-Choose an entry point for your runtime.
-
-- Node.js 20+ with `better-sqlite3` 9+: `@puddledb/puddle/better-sqlite3`. On Node.js 20, install a compatible driver release such as `better-sqlite3@12`.
-- Node.js 24.16+ with built-in `node:sqlite`: `@puddledb/puddle/node`.
-- Bun 1.4.5+: `@puddledb/puddle/bun`.
-
-```sh
-npm install @puddledb/puddle
-# Optional: install drizzle-orm to use the Drizzle adapter
-npm install drizzle-orm
-```
-
-### With Drizzle
-
-Import `drizzle` from the entry point for your runtime. Standard Drizzle options (`schema`, `logger`, `casing`) work out of the box, including relational queries (`db.query.*`).
-
-```ts
-import { sql } from "drizzle-orm";
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import { drizzle } from "@puddledb/puddle/node"; // or "@puddledb/puddle/bun"
-
-const settings = sqliteTable("settings", {
-  key: text().primaryKey(),
-  value: text().notNull(),
-  updatedAt: integer().notNull(),
-});
-
-const { db, close } = await drizzle(
-  {
-    s3: { bucket: "my-app-db", region: "us-east-1" },
-    key: "app.db",
-    initConnection(conn) {
-      conn.exec("PRAGMA foreign_keys = ON;");
-    },
-  },
-  { schema: { settings } },
-);
-
-try {
-  await db.transaction(async (tx) => {
-    await tx.run(
-      sql`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updatedAt INTEGER NOT NULL)`,
-    );
-    await tx
-      .insert(settings)
-      .values({ key: "theme", value: "dark", updatedAt: Date.now() })
-      .onConflictDoUpdate({
-        target: settings.key,
-        set: { value: "dark", updatedAt: Date.now() },
-      })
-      .run();
-  });
-
-  const all = await db.query.settings.findMany();
-  console.log(all);
-} finally {
-  await close();
-}
-```
-
-### Per-agent or per-workspace databases
-
-Use `createBucket` to create a `PuddleBucket` that manages multiple databases. Pass the object key to `bucket.read(key, fn)` or `bucket.transact(key, fn)`. The bucket opens each database on first use. Import `createBucket` from the entry point for your runtime.
-
-```ts
-import { createBucket } from "@puddledb/puddle/node";
-
-const bucket = createBucket({
-  s3: { bucket: "my-agent-state", region: "us-east-1" },
-});
-
-async function recordAgentStep(agentId: string, summary: string) {
-  await bucket.transact(`agents/${agentId}.db`, (conn) => {
-    conn.exec("CREATE TABLE IF NOT EXISTS steps (summary TEXT NOT NULL)");
-    conn.run("INSERT INTO steps (summary) VALUES (?)", [summary]);
-  });
-
-  return bucket
-    .client(`agents/${agentId}.db`)
-    .all("SELECT summary FROM steps ORDER BY rowid DESC LIMIT 10");
-}
-```
-
-To query the same database with Drizzle, pass a keyed client from the bucket.
-
-```ts
-import { drizzle } from "@puddledb/puddle/drizzle";
-import { sql } from "drizzle-orm";
-
-const agentId = "agent-42";
-await recordAgentStep(agentId, "Started");
-const db = drizzle(bucket.client(`agents/${agentId}.db`));
-const steps = await db.all(sql`SELECT summary FROM steps`);
-```
-
-Call `await bucket.close()` during application shutdown.
-
-### On Cloud Run with Google Cloud Storage
-
-Pass `gcs` instead of `s3` to use native GCS conditional writes. On Cloud Run, GKE, or GCE, credentials resolve automatically from the metadata server.
-
-```ts
-import { open } from "@puddledb/puddle/node"; // or "@puddledb/puddle/bun"
-
-const client = await open({
-  gcs: { bucket: "my-app-db" },
-  key: "app.db",
-  initConnection(conn) {
-    conn.exec("PRAGMA foreign_keys = ON;");
-  },
-});
-
-try {
-  await client.exec("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)");
-  await client.run("INSERT OR REPLACE INTO kv VALUES (?, ?)", ["env", "prod"]);
-
-  const row = await client.get<{ value: string }>("SELECT value FROM kv WHERE key = ?", ["env"]);
-  console.log(row?.value);
-} finally {
-  await client.close();
-}
-```
-
-### Query and transaction methods
-
-Use `all(sql, params)` for all matching rows and `get(sql, params)` for the first row or `undefined`. Both methods read from the local snapshot for read-only SQL and persist mutations such as `INSERT … RETURNING` before returning rows. Use `read(fn)` to run multiple reads against the same snapshot.
-
-Each sequential `run(sql, params)` or `exec(sql)` commits one snapshot upload. Use `transact(fn)` to batch multiple statements into one atomic transaction and one successful upload, as in the agent example. Concurrent writes can share an upload through group commit. If a conditional upload conflicts, Puddle reloads the latest snapshot and replays the SQL or transaction callback, so keep callbacks free of external side effects.
-
-## How does it work?
-
-Puddle is a thin wrapper over SQLite in Node and Bun that coordinates reading from and saving back to a SQLite file in your bucket. Using the native compare-and-swap primitives of S3 and GCS, it prevents concurrent writes from overwriting each other and replays the transaction against the latest file if two writers collide.
-
-```text
-Boot   ──► GET key ──► open local SQLite DB
-
-Read   ──► within maxStalenessMs?
-             ├─ yes ──► query local snapshot (0 network calls)
-             └─ no  ──► HEAD ──► unchanged: query local snapshot
-                             └── changed:   GET + swap snapshot
-
-Write  ──► run on staging DB ──► serialize ──► conditional PUT
-             ├─ 200 OK  ──► swap snapshot + resolve
-             └─ 412/409 ──► GET latest + replay transaction
-```
-
-## Tradeoffs
-
-Puddle scales horizontally across keys (thousands of small, isolated databases) rather than vertically inside one key. Because each commit uploads the full file, each individual database file works best when it stays small and has low write concurrency.
-
-Writes are always serialized by the bucket, whether you run one instance or many. Read freshness is tunable depending on your workload:
-
-- **Single client:** Reads stay local with zero network calls and full consistency.
-- **Multiple clients with bounded staleness or SWR:** Reads stay fast and local across replicas or during rolling deployments, while refreshes keep each instance within your freshness window.
-- **Multiple clients with fresh reads:** Set `maxStalenessMs: 0` to check the bucket before every read, trading an extra `HEAD` request for cross-replica read-after-write consistency.
-
-If you need high write throughput on a single SQLite database or multi-gigabyte files, consider [Litestream](https://litestream.io/). For large analytical datasets over object storage, consider [DuckDB](https://duckdb.org/). For general operational workloads or high-throughput actors, use a managed relational database, [Cloudflare D1](https://developers.cloudflare.com/d1/), or [Durable Objects](https://developers.cloudflare.com/durable-objects/).
-
-## Database size limits
-
-`maxDatabaseBytes` caps snapshot downloads and uploads at 64 MiB by default. Set it to a positive safe integer in bytes to change the limit, or to `Infinity` to disable the limit and size warnings.
-
-With a finite limit, Puddle warns once per client when a snapshot first reaches `sizeWarningPercent` during open, refresh, or commit. The threshold defaults to `80` and accepts numbers greater than 0 and less than 100. Set `sizeWarningPercent: false` to disable warnings.
-
-The `sizeWarning` event reaches `onEvent` with `byteLength`, `maxDatabaseBytes`, and `percent`, the actual snapshot size as a percentage of the limit. Puddle also logs a warning by default. Set `logSizeWarnings: false` to suppress the console warning while keeping the event.
-
-## Storage providers
-
-- **S3-compatible (`s3`):** Works with AWS S3, Cloudflare R2, MinIO, and other stores that enforce conditional `PutObject` preconditions (`If-Match` and `If-None-Match`). If you pass your own `@aws-sdk/client-s3` instance, configure `maxAttempts: 1`.
-- **Google Cloud Storage (`gcs`):** Uses the native GCS JSON API with `ifGenerationMatch`. On Cloud Run, GKE, or GCE, credentials resolve automatically from `GOOGLE_APPLICATION_CREDENTIALS` or the metadata server; you can also pass `serviceAccount`, `credentialsFile`, `getAccessToken`, or `accessToken`.
-- **Bucket setup:** Enable Object Versioning with a noncurrent-version lifecycle rule (for example 14 to 30 days) for point-in-time recovery and bounded storage cost.
-
-## API
-
-### Bucket methods
-
-| Method                     | Description                                                                                                                                                                                                                                                                                                                                                        |
-| :------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bucket.read(key, fn)`     | Lease the database for a read and refresh its snapshot according to the configured read policy.                                                                                                                                                                                                                                                                    |
-| `bucket.transact(key, fn)` | Lease the database for a write transaction and persist the updated snapshot to object storage.                                                                                                                                                                                                                                                                     |
-| `bucket.refresh(key)`      | Lease the database and check for a newer snapshot immediately.                                                                                                                                                                                                                                                                                                     |
-| `bucket.lease(key, fn)`    | Hold one client across multiple operations until the callback settles. Use the client only inside the callback and let the bucket close it.                                                                                                                                                                                                                        |
-| `bucket.client(key)`       | Get a lazy client handle for Drizzle or direct SQL with `all`, `get`, `run`, and `exec`. Each operation acquires its own lease and reopens the database if it was evicted. Handle stats reflect the resident client and return zero counters and a null ETag when the client is absent or the handle is closed. Closing the handle disables it and evicts the key. |
-| `bucket.evict(key)`        | Wait for active leases on the key, then close the cached client. Returns whether it evicted a client. Await eviction outside leased callbacks.                                                                                                                                                                                                                     |
-| `bucket.stats()`           | Report client count (including pending opens), snapshot bytes, hits, misses, evictions, and active leases. Coalesced accesses to a pending open count as hits.                                                                                                                                                                                                     |
-| `bucket.close()`           | Drain accepted work, close cached clients, and close the store if the bucket created it. New database operations fail with `DatabaseClosedError` once shutdown begins. Await shutdown outside leased callbacks.                                                                                                                                                    |
-
-### Bucket options
-
-| Option                 | Default                 | Description                                                                                                                          |
-| :--------------------- | :---------------------- | :----------------------------------------------------------------------------------------------------------------------------------- |
-| `store` / `s3` / `gcs` | Required                | Supply one storage source for all keys. The caller retains ownership of a supplied `store`.                                          |
-| `maxClients`           | `64`                    | Client count at which idle eviction starts. Accepts a positive safe integer or `Infinity` to disable the count limit.                |
-| `maxTotalBytes`        | `268_435_456` (256 MiB) | Total current snapshot bytes at which idle eviction starts. Accepts a positive safe integer or `Infinity` to disable the byte limit. |
-| `onBucketEvent`        | `undefined`             | Observe `open`, `hit`, `evict`, and `close` events.                                                                                  |
-
-When either limit is exceeded, the bucket evicts the least recently used idle clients first. Active leases can temporarily exceed either limit. With a finite byte limit, a snapshot larger than that limit is evicted once idle. The per-database `maxDatabaseBytes` still applies to downloads and writes.
-
-The bucket forwards client options such as `disk` and `maxStalenessMs` to each database. With `@puddledb/puddle`, use `createPuddleBucket({ ...options, engine })` to supply the SQLite engine explicitly.
-
-See [`packages/puddle/README.md`](./packages/puddle/README.md) for the full API reference, options, error codes, and FAQ.
-
 ## License
 
-Apache-2.0. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE). Copyright 2026 Strange Computer (Marc Porciuncula).
+Apache-2.0. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE).
+
+Built by [strange.computer](https://strange.computer).

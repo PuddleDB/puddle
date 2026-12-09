@@ -1,18 +1,19 @@
 {
   "name": "@puddledb/puddle",
   "version": "0.2.0",
-  "description": "SQLite persistence layer on standard cloud storage buckets (S3 and GCS)",
+  "description": "Little SQLite databases for your bucket (S3, GCS, and R2)",
   "keywords": [
     "drizzle",
     "gcs",
     "object-storage",
     "puddle",
     "puddledb",
+    "r2",
     "s3",
     "serverless",
     "sqlite"
   ],
-  "homepage": "https://github.com/PuddleDB/puddle#readme",
+  "homepage": "https://puddledb.dev",
   "bugs": {
     "url": "https://github.com/PuddleDB/puddle/issues"
   },
@@ -25,6 +26,7 @@
   },
   "files": [
     "dist",
+    "docs",
     "LICENSE",
     "NOTICE",
     "README.md"
