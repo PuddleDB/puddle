@@ -22,6 +22,7 @@ import {
 } from "drizzle-orm/sqlite-core";
 import * as drizzleUtils from "drizzle-orm/utils";
 import type { PuddleClient } from "./core.js";
+import { migrationTargets } from "./drizzle-internal.js";
 import type { LocalSqliteConnection, RunResult } from "./engine.js";
 import { isReadOnlySql } from "./sql-classify.js";
 
@@ -218,7 +219,7 @@ class S3Transaction<
 class S3Dialect extends SQLiteAsyncDialect {
   override migrate(
     migrations: MigrationMeta[],
-    session: SQLiteSession<"async", unknown, Record<string, unknown>, Record<string, never>>,
+    session: Parameters<SQLiteAsyncDialect["migrate"]>[1],
     config?: string | MigrationConfig,
   ): Promise<void> {
     if (!(session instanceof S3Session)) return super.migrate(migrations, session, config);
@@ -261,10 +262,15 @@ export function drizzle<TSchema extends Record<string, unknown> = Record<string,
     schema,
     logger,
   );
-  return new BaseSQLiteDatabase<"async", RunResult, TSchema, ExtractTablesWithRelations<TSchema>>(
+  const db = new BaseSQLiteDatabase<
     "async",
-    dialect,
-    session,
-    schema,
-  );
+    RunResult,
+    TSchema,
+    ExtractTablesWithRelations<TSchema>
+  >("async", dialect, session, schema);
+  migrationTargets.set(db, {
+    client,
+    apply: (migrations, migrationConfig) => dialect.migrate(migrations, session, migrationConfig),
+  });
+  return db;
 }
