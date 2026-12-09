@@ -30,11 +30,11 @@ Choose one runtime entry point. Each runtime entry point exports `open`, `create
 
 Install a `better-sqlite3` release compatible with your Node.js version.
 
-To wrap an existing `PuddleClient` or keyed bucket client with Drizzle, import `drizzle` from `@puddledb/puddle/drizzle`. To pass a custom SQLite engine or construct object stores manually, import from `@puddledb/puddle`.
+To wrap an existing `PuddleClient` or bucket client handle with Drizzle, import `drizzle` from `@puddledb/puddle/drizzle`. To pass a custom SQLite engine or construct object stores manually, import from `@puddledb/puddle`.
 
 ## Open a single database
 
-Pass an `s3` or `gcs` bucket configuration and the object `key` for your SQLite file. Use `initConnection` for per-connection SQLite pragmas because Puddle opens fresh local connections on boot, refresh, and conflict reload. Call `client.close()` during shutdown to drain in-flight reads and writes.
+Pass an `s3` or `gcs` bucket configuration and the object name (`key`) for your SQLite file. Use `initConnection` for per-connection SQLite pragmas because Puddle opens fresh local connections on boot, refresh, and conflict reload. Call `client.close()` during shutdown to drain in-flight reads and writes.
 
 ```ts
 import { open } from "@puddledb/puddle/node"; // or "@puddledb/puddle/bun" or "@puddledb/puddle/better-sqlite3"
@@ -60,7 +60,7 @@ try {
 }
 ```
 
-If the object key does not exist yet, Puddle starts with an empty SQLite database and creates the object in your bucket on the first write.
+If the object does not exist yet, Puddle starts with an empty SQLite database and creates it in your bucket on the first write.
 
 ## Choose your read consistency
 
@@ -70,7 +70,7 @@ Puddle checks the bucket for updates before reading by default (`maxStalenessMs:
 | :------------------------------------------ | :---------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------ |
 | **Multiple clients, fresh reads (default)** | `maxStalenessMs: 0`                                   | Checks the bucket before reading and downloads only if the file changed. Safe across multiple clients out of the box.                 |
 | **Multiple clients, cached reads**          | `maxStalenessMs: 15_000` (optional `readMode: "swr"`) | Serves the local snapshot with zero network calls inside the freshness window, trading cross-client immediacy for lower read latency. |
-| **Single exclusive owner**                  | `maxStalenessMs: Infinity`                            | Disables automatic remote checks for zero-network reads when only one client writes to the key at a time.                             |
+| **Single exclusive owner**                  | `maxStalenessMs: Infinity`                            | Disables automatic remote checks for zero-network reads when only one client writes to the database at a time.                        |
 
 Even when you opt into cached reads, writes and reads inside `transact()` (or `db.transaction()`) always serialize against the latest remote snapshot via conditional `PUT`. With `maxStalenessMs: 0`, group multi-query reads inside `client.read(fn)` so they share a single freshness check rather than checking once per statement.
 
@@ -148,7 +148,7 @@ Puddle exposes direct SQL helpers and callback-based read and write methods:
 - **`run(sql, params?)` and `exec(sql)`:** Run a single statement or SQL script in a transaction and commit one snapshot upload.
 - **`transact(fn)`:** Batch multiple statements into one atomic SQLite transaction and one conditional upload. Concurrent writes queued behind an in-flight upload can also share one upload through group commit.
 
-If another writer updates the bucket key before your conditional upload lands, Puddle downloads the latest snapshot and replays the SQL statement or transaction callback. Keep `transact()` and `db.transaction()` callbacks deterministic and free of external side effects such as sending emails or charging cards.
+If another writer updates the database object before your conditional upload lands, Puddle downloads the latest snapshot and replays the SQL statement or transaction callback. Keep `transact()` and `db.transaction()` callbacks deterministic and free of external side effects such as sending emails or charging cards.
 
 ## Next steps
 

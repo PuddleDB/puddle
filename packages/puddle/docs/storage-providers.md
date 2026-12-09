@@ -36,13 +36,15 @@ const client = await open({
 });
 ```
 
+Cloudflare R2 enforces per-object write rate limits (`HTTP 429`) that you can hit under frequent writes to the same object, so batch mutations inside `transact()` and shard across separate databases for active workloads.
+
 ### Passing your own AWS SDK client
 
 If you pass a pre-configured `@aws-sdk/client-s3` instance via `s3.client`, configure it with `maxAttempts: 1`. SDK-level retries on a `PutObject` whose response was lost can hide write outcomes from Puddle's conflict and reconciliation logic.
 
 ### Verifying conditional-write support
 
-Some S3-compatible stores and emulators silently ignore `If-Match` or `If-None-Match`. Set `verifyConditionalWrites: true` on `open()` (or call `verifyStoreConditionalWrites(store, key)` directly) to probe conditional-write enforcement at startup using a temporary sibling key. The probe requires delete permission on that sibling key.
+Some S3-compatible stores and emulators silently ignore `If-Match` or `If-None-Match`. Set `verifyConditionalWrites: true` on `open()` (or call `verifyStoreConditionalWrites(store, key)` directly) to probe conditional-write enforcement at startup using a temporary sibling object. The probe requires delete permission on that object.
 
 ## Google Cloud Storage (`gcs`)
 
@@ -56,6 +58,8 @@ const client = await open({
   key: "app.db",
 });
 ```
+
+Google Cloud Storage enforces per-object write rate limits (`HTTP 429`) that you can hit under frequent writes to the same object, so batch mutations inside `transact()` and shard across separate databases for active workloads.
 
 ### GCS credential resolution
 
@@ -75,6 +79,5 @@ Supply `store` with any implementation of the `ObjectStore` interface (`head`, `
 
 Because every committed snapshot is a plain SQLite 3 file in your bucket, standard bucket features work directly on your databases:
 
-- **Forking and branching:** Copy an object key (`CopyObject` on S3 or object copy on GCS) to fork or clone a database without running custom backup tooling.
-- **Point-in-time recovery:** Enable Object Versioning on your bucket with a noncurrent-version lifecycle rule to expire older versions according to your retention policy, letting you roll back any database to an earlier committed transaction while keeping storage costs bounded.
+- **Forking and backups:** Copy an object to fork, clone, or back up a database without running custom backup tooling.
 - **Inspection and deletion:** Download any snapshot and open it directly in the `sqlite3` CLI, or delete a database with a single object delete.
