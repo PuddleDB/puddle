@@ -34,11 +34,46 @@ jobs:
           cache: pnpm
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
+      - id: release-title
+        name: Compute version PR title
+        run: |
+          node --input-type=module - <<'EOF'
+          import { spawnSync } from "node:child_process";
+          import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { join } from "node:path";
+
+          const statusFile = join(process.env.RUNNER_TEMP ?? tmpdir(), "changeset-status.json");
+          rmSync(statusFile, { force: true });
+
+          const result = spawnSync("pnpm", ["exec", "changeset", "status", `--output=${statusFile}`], {
+            stdio: "inherit",
+          });
+          if (result.error) throw result.error;
+
+          let title = "Version packages";
+          if (result.status === 0 && existsSync(statusFile)) {
+            const plan = JSON.parse(readFileSync(statusFile, "utf8"));
+            const releases = (plan.releases ?? [])
+              .filter((release) => release.type !== "none")
+              .sort((a, b) => a.name.localeCompare(b.name));
+
+            if (releases.length === 1 && releases[0].name === "@puddledb/puddle") {
+              title = `Release v${releases[0].newVersion}`;
+            } else if (releases.length > 0) {
+              title = `Release ${releases.map((r) => `${r.name}@${r.newVersion}`).join(", ")}`;
+            }
+          }
+
+          rmSync(statusFile, { force: true });
+          console.log(`Version PR title: ${title}`);
+          appendFileSync(process.env.GITHUB_OUTPUT, `title=${title}\n`);
+          EOF
       - name: Create or update version PR
         uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
         with:
-          title: Version packages
-          commit: Version packages
+          title: ${{ steps.release-title.outputs.title }}
+          commit: ${{ steps.release-title.outputs.title }}
           version: pnpm changeset:version
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
