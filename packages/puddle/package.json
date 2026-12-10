@@ -1,6 +1,6 @@
 {
   "name": "@puddledb/puddle",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Little SQLite databases for your bucket (S3, GCS, and R2)",
   "keywords": [
     "drizzle",

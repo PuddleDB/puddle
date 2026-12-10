@@ -1,5 +1,13 @@
 # @puddledb/puddle
 
+## 0.3.0
+
+### Minor Changes
+
+- 4ad9e57: Default to `maxStalenessMs: 0` for fresh reads. Puddle checks snapshot freshness with a HEAD request on each read by default. Set `maxStalenessMs: 15_000` to keep the previous 15-second window between checks.
+- 09a4e14: Add the `@puddledb/puddle/drizzle/migrator` entry point for applying Drizzle migrations from a folder or a bundled journal. Databases with no pending migrations skip snapshot writes.
+- 770a860: Added automatic jittered retries for object-store uploads (`writeRetry`) and `HEAD`/`GET` reads (`readRetry`), sharing `RetryOptions`, `RateLimitError`, and `TransientStoreError`, along with `stats().rateLimits` and `"rateLimit"` events. Throttled uploads retry directly while coalescing queued `groupCommit` writes during backoff, transient `5xx` and network upload failures retry only after `HEAD` confirms the remote ETag is unchanged, and transient read failures retry across boot, refresh, conflict replay, and write reconciliation.
+
 ## 0.2.0
 
 ### Minor Changes
