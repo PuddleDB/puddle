@@ -6,6 +6,8 @@ import {
   DatabaseClosedError,
   DatabaseTooLargeError,
   InvalidDatabaseError,
+  RateLimitError,
+  TransientStoreError,
   type PuddleEvent,
 } from "./index.js";
 import {
@@ -96,6 +98,7 @@ it.each(["run", "exec"] as const)("replays %s against the conflict winner", asyn
   await create(winner);
   const stale = await connect(store);
   await insert(winner, "winner");
+  vi.spyOn(store, "get").mockRejectedValueOnce(new RateLimitError());
 
   if (method === "run") {
     await expect(stale.run("INSERT INTO entries VALUES (?)", ["run"])).resolves.toEqual({
@@ -177,8 +180,10 @@ it("reconciles and resolves a successful PUT whose response was lost", async () 
   store.afterPut = () => {
     throw new Error("timeout");
   };
+  vi.spyOn(store, "head").mockRejectedValueOnce(new RateLimitError());
+  vi.spyOn(store, "get").mockRejectedValueOnce(new RateLimitError());
   await expect(insert(client, "durable")).resolves.toMatchObject({ changes: 1 });
-  expect(client.stats()).toMatchObject({ heads: 1, gets: 2, lastVerifiedAt: 42 });
+  expect(client.stats()).toMatchObject({ heads: 2, gets: 3, puts: 2, lastVerifiedAt: 42 });
   await expectRows(client, ["durable"]);
 });
 
@@ -604,4 +609,420 @@ it("emits byteLength, batchSize, attempts, changed, and durationMs on commit and
     durationMs: 0,
   });
   expect(refreshes.at(-1)!.byteLength).toBe(conflictCommit.byteLength);
+});
+
+it("retries rate-limited PUTs with equal-jitter backoff, Retry-After floor, no HEAD reconciliation, and no callback replay", async () => {
+  const store = new MemoryStore();
+  let clock = 1_000;
+  const sleeps: number[] = [];
+  const events: PuddleEvent[] = [];
+  const client = await connect(store, {
+    now: () => clock,
+    random: () => 0.5,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+    },
+    onEvent: (event) => events.push(event),
+  });
+  await create(client);
+
+  let remainingRateLimits = 3;
+  store.beforePut = () => {
+    if (remainingRateLimits === 3) {
+      remainingRateLimits--;
+      throw new RateLimitError();
+    }
+    if (remainingRateLimits === 2) {
+      remainingRateLimits--;
+      throw new RateLimitError(undefined, { retryAfterMs: 1_200 });
+    }
+    if (remainingRateLimits === 1) {
+      remainingRateLimits--;
+      throw new RateLimitError(undefined, { retryAfterMs: 100 });
+    }
+  };
+
+  let callbackRuns = 0;
+  await client.transact((conn) => {
+    callbackRuns++;
+    conn.run("INSERT INTO entries VALUES (?)", ["saved"]);
+  });
+
+  // Equal jitter at random=0.5: 0.75 * base * 2^(attempt-1) => 375, max(750, 1200)=1200, max(1500, 100)=1500
+  expect(sleeps).toEqual([375, 1_200, 1_500]);
+  expect(callbackRuns).toBe(1);
+  expect(store.heads).toBe(0);
+  expect(client.stats()).toMatchObject({
+    puts: 5,
+    heads: 0,
+    conflicts: 0,
+    rateLimits: 3,
+    rollbacks: 0,
+  });
+  expect(events.filter((event) => event.type === "rateLimit")).toEqual([
+    { type: "rateLimit", attempt: 1, delayMs: 375, retryAfterMs: undefined },
+    { type: "rateLimit", attempt: 2, delayMs: 1_200, retryAfterMs: 1_200 },
+    { type: "rateLimit", attempt: 3, delayMs: 1_500, retryAfterMs: 100 },
+  ]);
+  const commit = events.filter((event) => event.type === "commit").at(-1);
+  expect(commit).toMatchObject({ attempts: 4, batchSize: 1, durationMs: 3_075 });
+  await expectRows(await connect(store), ["saved"]);
+});
+
+it("coalesces writes queued during rate-limit backoff when groupCommit is enabled, and replays the combined batch on subsequent 412", async () => {
+  const store = new MemoryStore();
+  const a = await connect(store);
+  await create(a);
+
+  const sleeping = gate();
+  let backoffStarted = false;
+  const b = await connect(store, {
+    random: () => 0.5,
+    sleep: async () => {
+      if (!backoffStarted) {
+        backoffStarted = true;
+        await sleeping.pause();
+      }
+    },
+  });
+
+  let rateLimitOnce = true;
+  store.beforePut = () => {
+    if (rateLimitOnce) {
+      rateLimitOnce = false;
+      throw new RateLimitError();
+    }
+  };
+
+  let firstRuns = 0;
+  let secondRuns = 0;
+  const first = b.transact((conn) => {
+    firstRuns++;
+    conn.run("INSERT INTO entries VALUES (?)", ["first"]);
+    return "first-ok";
+  });
+
+  await Promise.race([sleeping.entered, first]);
+  const second = b.transact((conn) => {
+    secondRuns++;
+    conn.run("INSERT INTO entries VALUES (?)", ["second"]);
+    return "second-ok";
+  });
+  // Another replica commits while b is sleeping on rate-limit backoff.
+  await insert(a, "remote");
+  sleeping.release();
+
+  await expect(Promise.all([first, second])).resolves.toEqual(["first-ok", "second-ok"]);
+  // First ran initially + once on 412 replay; second ran on coalesce + once on 412 replay.
+  expect(firstRuns).toBe(2);
+  expect(secondRuns).toBe(2);
+  expect(b.stats()).toMatchObject({ batches: 1, rateLimits: 1, conflicts: 1, puts: 3 });
+  await expectRows(await connect(store), ["first", "remote", "second"]);
+});
+
+it("does not coalesce queued writes during rate-limit backoff when groupCommit is disabled", async () => {
+  const store = new MemoryStore();
+  const sleeping = gate();
+  let backoffStarted = false;
+  const client = await connect(store, {
+    groupCommit: false,
+    sleep: async () => {
+      if (!backoffStarted) {
+        backoffStarted = true;
+        await sleeping.pause();
+      }
+    },
+  });
+  await create(client);
+
+  let rateLimitOnce = true;
+  store.beforePut = () => {
+    if (rateLimitOnce) {
+      rateLimitOnce = false;
+      throw new RateLimitError();
+    }
+  };
+
+  const first = insert(client, "first");
+  await Promise.race([sleeping.entered, first]);
+  const second = insert(client, "second");
+  sleeping.release();
+
+  await Promise.all([first, second]);
+  expect(client.stats()).toMatchObject({ batches: 3, rateLimits: 1, puts: 4 });
+  await expectRows(client, ["first", "second"]);
+});
+
+it("enforces writeRetry false, maxRetries, maxWaitMs, and Retry-After exceeding remaining budget", async () => {
+  const store = new MemoryStore();
+  let clock = 0;
+  const sleeps: number[] = [];
+  const disabled = await connect(store, { writeRetry: false });
+  await create(disabled);
+  store.beforePut = () => {
+    throw new RateLimitError(undefined, { retryAfterMs: 500 });
+  };
+  await expect(insert(disabled, "disabled")).rejects.toMatchObject({
+    code: "RATE_LIMIT",
+    attempts: 1,
+    retryAfterMs: 500,
+  });
+  expect(store.heads).toBe(0);
+  await expectRows(disabled, []);
+
+  // Bound by maxRetries
+  store.beforePut = undefined;
+  const retryCapped = await connect(store, {
+    now: () => clock,
+    random: () => 0,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+    },
+    writeRetry: { maxRetries: 2, baseDelayMs: 500, maxDelayMs: 4_000, maxWaitMs: 10_000 },
+  });
+  store.beforePut = () => {
+    throw new RateLimitError();
+  };
+  await expect(insert(retryCapped, "capped")).rejects.toMatchObject({
+    code: "RATE_LIMIT",
+    attempts: 3,
+  });
+  expect(sleeps).toEqual([250, 500]);
+  expect(retryCapped.stats()).toMatchObject({ rateLimits: 3, rollbacks: 1 });
+
+  // Bound by maxWaitMs (clamps sleep and stops when budget runs out)
+  clock = 0;
+  sleeps.length = 0;
+  store.beforePut = undefined;
+  const lagCapped = await connect(store, {
+    now: () => clock,
+    random: () => 1,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+    },
+    writeRetry: { maxRetries: 5, baseDelayMs: 500, maxDelayMs: 4_000, maxWaitMs: 900 },
+  });
+  store.beforePut = () => {
+    throw new RateLimitError();
+  };
+  await expect(insert(lagCapped, "lag")).rejects.toMatchObject({
+    code: "RATE_LIMIT",
+    attempts: 3,
+  });
+  expect(sleeps).toEqual([500, 400]);
+
+  // Immediate failure when Retry-After exceeds remaining maxWaitMs
+  clock = 0;
+  sleeps.length = 0;
+  store.beforePut = () => {
+    throw new RateLimitError(undefined, { retryAfterMs: 1_500 });
+  };
+  await expect(insert(lagCapped, "too-long")).rejects.toMatchObject({
+    code: "RATE_LIMIT",
+    attempts: 1,
+    retryAfterMs: 1_500,
+  });
+  expect(sleeps).toEqual([]);
+});
+
+it("rejects the batch with DatabaseTooLargeError if a coalesced write exceeds maxDatabaseBytes", async () => {
+  const store = new MemoryStore();
+  const sleeping = gate();
+  let backoffStarted = false;
+  const client = await connect(store, {
+    maxDatabaseBytes: 8192,
+    sizeWarningPercent: false,
+    sleep: async () => {
+      if (!backoffStarted) {
+        backoffStarted = true;
+        await sleeping.pause();
+      }
+    },
+  });
+  await create(client);
+
+  let rateLimitOnce = true;
+  store.beforePut = () => {
+    if (rateLimitOnce) {
+      rateLimitOnce = false;
+      throw new RateLimitError();
+    }
+  };
+
+  const first = insert(client, "small");
+  await Promise.race([sleeping.entered, first]);
+  const second = insert(client, "x".repeat(16_000));
+  sleeping.release();
+
+  const settled = await Promise.allSettled([first, second]);
+  expect(settled[0].status).toBe("rejected");
+  expect(settled[1].status).toBe("rejected");
+  expect((settled[0] as PromiseRejectedResult).reason).toBeInstanceOf(DatabaseTooLargeError);
+  expect((settled[1] as PromiseRejectedResult).reason).toBeInstanceOf(DatabaseTooLargeError);
+  await expectRows(client, []);
+});
+
+it.each([
+  { maxRetries: -1 },
+  { maxRetries: 1.5 },
+  { maxRetries: Infinity },
+  { baseDelayMs: -1 },
+  { baseDelayMs: NaN },
+  { baseDelayMs: Infinity },
+  { maxDelayMs: -1 },
+  { maxDelayMs: NaN },
+  { maxWaitMs: -1 },
+  { maxWaitMs: NaN },
+])("rejects invalid writeRetry option %o", async (writeRetry) => {
+  await expect(connect(new MemoryStore(), { writeRetry })).rejects.toBeInstanceOf(
+    ConfigurationError,
+  );
+});
+
+it("reconciles unchanged ETag and retries TransientStoreError writes with coalescing and budget caps", async () => {
+  const store = new MemoryStore();
+  let clock = 0;
+  const sleeps: number[] = [];
+  const sleeping = gate();
+  let paused = false;
+  const client = await connect(store, {
+    now: () => clock,
+    random: () => 0,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+      if (!paused) {
+        paused = true;
+        await sleeping.pause();
+      }
+    },
+  });
+  await create(client);
+
+  let failOnce = true;
+  store.beforePut = () => {
+    if (failOnce) {
+      failOnce = false;
+      throw new TransientStoreError("HTTP 503", { retryAfterMs: 800 });
+    }
+  };
+
+  const first = insert(client, "first");
+  await Promise.race([sleeping.entered, first]);
+  const second = insert(client, "second");
+  sleeping.release();
+
+  await Promise.all([first, second]);
+  expect(sleeps).toEqual([800]);
+  expect(store.heads).toBe(1);
+  expect(client.stats()).toMatchObject({ puts: 3, heads: 1, rateLimits: 0, rollbacks: 0 });
+  await expectRows(client, ["first", "second"]);
+
+  // Exhausting write retries on persistent TransientStoreError rolls back and surfaces attempts
+  store.beforePut = () => {
+    throw new TransientStoreError("HTTP 503", { retryAfterMs: 100 });
+  };
+  await expect(insert(client, "never")).rejects.toMatchObject({
+    code: "TRANSIENT_STORE",
+    attempts: 5,
+    retryAfterMs: 100,
+  });
+  await expectRows(client, ["first", "second"]);
+});
+
+it("promotes silently committed TransientStoreError writes and throws AmbiguousWriteError when remote diverged", async () => {
+  const store = new MemoryStore();
+  const sleeps: number[] = [];
+  const client = await connect(store, {
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+  });
+  await create(client);
+
+  // Silent commit before transient transport drop -> reconcile & promote without retrying PUT
+  store.afterPut = () => {
+    throw new TransientStoreError("socket closed");
+  };
+  await expect(insert(client, "promoted")).resolves.toMatchObject({ changes: 1 });
+  expect(sleeps).toEqual([]);
+  expect(client.stats()).toMatchObject({ puts: 2, heads: 1 });
+  await expectRows(client, ["promoted"]);
+
+  // Diverged remote ETag with different bytes -> AmbiguousWriteError, no PUT retry
+  store.afterPut = undefined;
+  const peer = await connect(store);
+  store.beforePut = () => {
+    // Simulate a concurrent write landing before our HEAD reconciliation
+    store.beforePut = undefined;
+    throw new TransientStoreError("socket reset");
+  };
+  const origHead = store.head.bind(store);
+  let raceOnce = true;
+  vi.spyOn(store, "head").mockImplementation(async (key) => {
+    if (raceOnce) {
+      raceOnce = false;
+      await insert(peer, "concurrent");
+    }
+    return origHead(key);
+  });
+  await expect(insert(client, "ambiguous")).rejects.toBeInstanceOf(AmbiguousWriteError);
+  expect(sleeps).toEqual([]);
+  await expectRows(client, ["concurrent", "promoted"]);
+});
+
+it("honors Retry-After on boot and keeps read throttles out of write telemetry", async () => {
+  const store = new MemoryStore();
+  const get = vi
+    .spyOn(store, "get")
+    .mockRejectedValueOnce(new RateLimitError(undefined, { retryAfterMs: 1_200 }));
+  const sleep = vi.fn(async () => {});
+  const onEvent = vi.fn();
+  const client = await connect(store, { sleep, onEvent, writeRetry: false });
+  expect(sleep.mock.calls).toEqual([[1_200]]);
+  expect(get).toHaveBeenCalledTimes(2);
+  expect(client.stats()).toMatchObject({ gets: 2, rateLimits: 0 });
+  expect(onEvent).not.toHaveBeenCalled();
+});
+
+it.each([
+  [false, 1],
+  [{ maxRetries: 1 }, 2],
+  [{ maxWaitMs: 999 }, 1],
+] as const)("bounds retries for readRetry=%o", async (readRetry, attempts) => {
+  const store = new MemoryStore();
+  const error = new RateLimitError(undefined, { retryAfterMs: 1_000 });
+  const get = vi.spyOn(store, "get").mockRejectedValue(error);
+  await expect(connect(store, { readRetry })).rejects.toBe(error);
+  expect(get).toHaveBeenCalledTimes(attempts);
+});
+
+it.each([
+  new DatabaseTooLargeError(2, 1),
+  new ConditionalWriteUnsupportedError("missing version"),
+  new ConfigurationError("invalid credentials"),
+  new InvalidDatabaseError(),
+])("fails immediately on %s", async (error) => {
+  const store = new MemoryStore();
+  const get = vi.spyOn(store, "get").mockRejectedValue(error);
+  await expect(connect(store)).rejects.toBe(error);
+  expect(get).toHaveBeenCalledTimes(1);
+});
+
+it.each(["revalidate", "swr"] as const)("retries stale reads in %s mode", async (readMode) => {
+  const store = new MemoryStore();
+  const writer = await connect(store);
+  await create(writer);
+  const reader = await connect(store, { readMode, maxStalenessMs: 0 });
+  await insert(writer, "remote");
+  vi.spyOn(store, "head").mockRejectedValueOnce(new RateLimitError());
+  vi.spyOn(store, "get").mockRejectedValueOnce(new RateLimitError());
+
+  await expectRows(reader, readMode === "swr" ? [] : ["remote"]);
+  if (readMode === "swr") await reader.refresh();
+  expect(reader.stats()).toMatchObject({ heads: 2, gets: 3 });
+  await expectRows(reader, ["remote"]);
 });

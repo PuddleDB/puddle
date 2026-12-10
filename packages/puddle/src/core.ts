@@ -10,6 +10,8 @@ import {
   DatabaseClosedError,
   DatabaseTooLargeError,
   InvalidDatabaseError,
+  RateLimitError,
+  TransientStoreError,
 } from "./errors.js";
 import { createGcsObjectStore, type GcsObjectStoreConfig } from "./gcs.js";
 import { isReadOnlySql } from "./sql-classify.js";
@@ -46,7 +48,23 @@ export type PuddleEvent =
       percent: number;
     }
   | { type: "conflict"; attempt: number; etag: string | null }
+  | { type: "rateLimit"; attempt: number; delayMs: number; retryAfterMs?: number }
   | { type: "error"; operation: "refresh" | "write" | "close"; error: unknown };
+
+/** Configuration for equal-jitter exponential backoff on retryable object-store requests. */
+export interface RetryOptions {
+  /** Maximum retry attempts. Defaults to `4`. Use `0` to disable retries. */
+  maxRetries?: number;
+  /** Base delay in milliseconds for equal-jitter exponential backoff. Defaults to `500`. */
+  baseDelayMs?: number;
+  /** Maximum single backoff delay in milliseconds. Defaults to `4_000`. Use `Infinity` for no cap. */
+  maxDelayMs?: number;
+  /**
+   * Maximum total elapsed time in milliseconds for scheduling retries before failing
+   * (does not abort an in-flight request). Defaults to `10_000`. Use `Infinity` for no time limit.
+   */
+  maxWaitMs?: number;
+}
 
 /** Configuration for {@link openPuddle}. Supply exactly one of `store`, `s3`, or `gcs`. */
 export type PuddleOptions = (
@@ -89,6 +107,21 @@ export type PuddleOptions = (
   maxRetries?: number;
   /** Base delay in milliseconds for jittered exponential conflict backoff. Defaults to `25`. */
   retryBaseDelayMs?: number;
+  /**
+   * Jittered retry policy for conditional writes: retries throttling (`429` or S3 `SlowDown` /
+   * `TooManyRequests`) directly, and retries transient `500`/`502`/`503`/`504` or recognized
+   * network errors after `HEAD` confirms the remote ETag is unchanged.
+   * Enabled by default (`maxRetries: 4`, `baseDelayMs: 500`, `maxDelayMs: 4_000`, `maxWaitMs: 10_000`).
+   * Set to `false` or `maxRetries: 0` to disable write retries.
+   */
+  writeRetry?: false | RetryOptions;
+  /**
+   * Jittered retry policy for object-store `HEAD` and `GET` on throttling, `500`/`502`/`503`/`504`,
+   * and recognized socket, DNS, or timeout errors. Enabled by default (`maxRetries: 4`,
+   * `baseDelayMs: 500`, `maxDelayMs: 4_000`, `maxWaitMs: 10_000`). Set to `false` or `maxRetries: 0`
+   * to disable read retries.
+   */
+  readRetry?: false | RetryOptions;
   /** Combine write callbacks queued behind an in-flight upload into a single S3 PUT. Defaults to `true`. */
   groupCommit?: boolean;
   /**
@@ -113,7 +146,7 @@ export type PuddleOptions = (
    * Use this for per-connection settings such as `PRAGMA foreign_keys = ON`.
    */
   initConnection?: (conn: LocalSqliteConnection) => void;
-  /** Optional observer for commits, refreshes, size warnings, conflicts, and errors. Observer errors are ignored. */
+  /** Optional observer for commits, refreshes, size warnings, conflicts, rate limits, and errors. Observer errors are ignored. */
   onEvent?: (event: PuddleEvent) => void;
   /** Injectable clock for deterministic testing. Defaults to `Date.now`. */
   now?: () => number;
@@ -140,6 +173,7 @@ export interface PuddleStats {
   heads: number;
   gets: number;
   conflicts: number;
+  rateLimits: number;
   batches: number;
   rollbacks: number;
 }
@@ -245,6 +279,30 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
   ) {
     throw new ConfigurationError("sizeWarningPercent must be false or a number between 0 and 100");
   }
+  function retryPolicy(name: "writeRetry" | "readRetry"): Required<RetryOptions> {
+    const config = options[name];
+    if (config === false) return { maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0, maxWaitMs: 0 };
+    const {
+      maxRetries = 4,
+      baseDelayMs = 500,
+      maxDelayMs = 4_000,
+      maxWaitMs = 10_000,
+    } = config ?? {};
+    if (
+      !Number.isSafeInteger(maxRetries) ||
+      maxRetries < 0 ||
+      !Number.isFinite(baseDelayMs) ||
+      baseDelayMs < 0 ||
+      !(maxDelayMs >= 0) ||
+      !(maxWaitMs >= 0)
+    ) {
+      throw new ConfigurationError(`Invalid ${name} configuration`);
+    }
+    return { maxRetries, baseDelayMs, maxDelayMs, maxWaitMs };
+  }
+
+  const writeRetryPolicy = retryPolicy("writeRetry");
+  const readPolicy = retryPolicy("readRetry");
   const sizeWarningBytes =
     sizeWarningPercent === false || maxDatabaseBytes === Infinity
       ? Infinity
@@ -263,6 +321,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     heads: 0,
     gets: 0,
     conflicts: 0,
+    rateLimits: 0,
     batches: 0,
     rollbacks: 0,
   };
@@ -377,11 +436,58 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     warnAboutSize(next.byteLength);
   }
 
+  function computeRetryDelay(
+    policy: Required<RetryOptions>,
+    retryNumber: number,
+    retryAfterMs: number | undefined,
+    startedAt: number,
+  ): number | null {
+    if (retryNumber > policy.maxRetries) return null;
+    const elapsedMs = Math.max(0, now() - startedAt);
+    const remainingMs = policy.maxWaitMs === Infinity ? Infinity : policy.maxWaitMs - elapsedMs;
+    if (remainingMs <= 0) return null;
+    const minDelay =
+      retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+        ? retryAfterMs
+        : 0;
+    if (minDelay > remainingMs || minDelay > 2_147_483_647) return null;
+    const expDelay = Math.min(
+      policy.baseDelayMs === 0 ? 0 : 2 ** (retryNumber - 1) * policy.baseDelayMs,
+      policy.maxDelayMs,
+      2_147_483_647,
+    );
+    const jitteredDelay = expDelay * (0.5 + 0.5 * random());
+    return Math.min(Math.max(jitteredDelay, minDelay), remainingMs, 2_147_483_647);
+  }
+
+  async function retryRead<T>(read: () => Promise<T>): Promise<T> {
+    const startedAt = now();
+    for (let retryNumber = 1; ; retryNumber++) {
+      try {
+        return await read();
+      } catch (error) {
+        if (!(error instanceof RateLimitError || error instanceof TransientStoreError)) throw error;
+        const delay = computeRetryDelay(readPolicy, retryNumber, error.retryAfterMs, startedAt);
+        if (delay === null) throw error;
+        await sleep(delay);
+      }
+    }
+  }
+
+  function headObject() {
+    return retryRead(() => {
+      counts.heads++;
+      return store.head(key);
+    });
+  }
+
   function getObject() {
-    counts.gets++;
-    return maxDatabaseBytes === Infinity
-      ? store.get(key)
-      : store.get(key, { maxBytes: maxDatabaseBytes });
+    return retryRead(() => {
+      counts.gets++;
+      return maxDatabaseBytes === Infinity
+        ? store.get(key)
+        : store.get(key, { maxBytes: maxDatabaseBytes });
+    });
   }
 
   try {
@@ -403,8 +509,7 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
     const startedAt = now();
     const expected = current;
     const expectedEtag = expected.etag;
-    counts.heads++;
-    const remote = await store.head(key);
+    const remote = await headObject();
     if ((remote?.etag ?? null) === expectedEtag) {
       if (current === expected) verified();
       emit({
@@ -499,7 +604,9 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
 
   async function commitBatch(batch: PendingWrite[]) {
     const startedAt = now();
-    for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+    let totalAttempts = 0;
+    let writeRetryAttempts = 0;
+    for (let conflictAttempt = 1; conflictAttempt <= maxRetries + 1; conflictAttempt++) {
       const staging = openSnapshot(current.bytes, current.etag, current);
       let promoted = false;
 
@@ -513,106 +620,186 @@ export async function openPuddle(options: PuddleOptions): Promise<PuddleClient> 
       try {
         const results: WriteResult[] = [];
         for (const item of batch) results.push(await applyWrite(staging.conn, item));
-        const succeeded = results.filter((result) => result.ok).length;
+        let succeeded = results.filter((result) => result.ok).length;
         if (succeeded === 0) {
           settle(batch, results);
           return;
         }
 
-        let uploading = false;
         let uploadedBytes: Uint8Array | undefined;
-        try {
-          const bytes = staging.file
-            ? staging.file.export(staging.conn, maxDatabaseBytes)
-            : staging.conn.serialize();
-          checkSize(bytes);
-          uploadedBytes = bytes;
-          counts.puts++;
-          uploading = true;
-          const condition =
-            current.etag === null ? ({ ifNoneMatch: "*" } as const) : { ifMatch: current.etag };
-          const { etag } = await store.put(key, bytes, condition);
-          promote(bytes, etag);
-          verified();
-          settle(batch, results);
-          emit({
-            type: "commit",
-            etag,
-            byteLength: bytes.byteLength,
-            batchSize: succeeded,
-            attempts: attempt,
-            durationMs: Math.max(0, now() - startedAt),
-          });
-          return;
-        } catch (error) {
-          if (!(error instanceof ConflictError) || !uploading) {
-            let finalError: unknown = error;
-            if (uploading && uploadedBytes && !promoted) {
-              try {
-                counts.heads++;
-                const remote = await store.head(key);
-                if ((remote?.etag ?? null) === current.etag) {
-                  // Remote ETag is unchanged, so the failed PUT definitely did not commit.
-                  verified();
-                } else {
-                  const latest = await getObject();
-                  if (latest && bytesEqual(latest.body, uploadedBytes)) {
-                    // The remote object holds our exact snapshot: promote and resolve cleanly.
-                    promote(uploadedBytes, latest.etag);
+        async function backoffAndCoalesce(delayMs: number) {
+          await sleep(delayMs);
+          if (groupCommit && queue.length > 0) {
+            const extra = queue.splice(0, queue.length);
+            let addedSucceeded = 0;
+            for (const item of extra) {
+              batch.push(item);
+              const result = await applyWrite(staging.conn, item);
+              results.push(result);
+              if (result.ok) addedSucceeded++;
+            }
+            if (addedSucceeded > 0) {
+              succeeded += addedSucceeded;
+              uploadedBytes = undefined;
+            }
+          }
+        }
+
+        for (;;) {
+          let uploading = false;
+          try {
+            if (!uploadedBytes) {
+              const bytes = staging.file
+                ? staging.file.export(staging.conn, maxDatabaseBytes)
+                : staging.conn.serialize();
+              checkSize(bytes);
+              uploadedBytes = bytes;
+            }
+            totalAttempts++;
+            counts.puts++;
+            uploading = true;
+            const condition =
+              current.etag === null ? ({ ifNoneMatch: "*" } as const) : { ifMatch: current.etag };
+            const { etag } = await store.put(key, uploadedBytes, condition);
+            promote(uploadedBytes, etag);
+            verified();
+            settle(batch, results);
+            emit({
+              type: "commit",
+              etag,
+              byteLength: uploadedBytes.byteLength,
+              batchSize: succeeded,
+              attempts: totalAttempts,
+              durationMs: Math.max(0, now() - startedAt),
+            });
+            return;
+          } catch (error) {
+            if (error instanceof RateLimitError && uploading) {
+              counts.rateLimits++;
+              const nextAttempt = writeRetryAttempts + 1;
+              const delayMs = computeRetryDelay(
+                writeRetryPolicy,
+                nextAttempt,
+                error.retryAfterMs,
+                startedAt,
+              );
+              if (delayMs === null) {
+                const finalError = new RateLimitError("Puddle write rate-limit retries exhausted", {
+                  attempts: nextAttempt,
+                  retryAfterMs: error.retryAfterMs,
+                  cause: error,
+                });
+                counts.rollbacks++;
+                try {
+                  replace(openSnapshot(current.bytes, current.etag, current));
+                } finally {
+                  settle(batch, results, { error: finalError });
+                  emit({ type: "error", operation: "write", error: finalError });
+                }
+                return;
+              }
+              writeRetryAttempts = nextAttempt;
+              emit({
+                type: "rateLimit",
+                attempt: writeRetryAttempts,
+                delayMs,
+                retryAfterMs: error.retryAfterMs,
+              });
+              await backoffAndCoalesce(delayMs);
+              continue;
+            }
+            if (!(error instanceof ConflictError) || !uploading) {
+              let finalError: unknown = error;
+              let confirmedUncommitted = false;
+              if (uploading && uploadedBytes && !promoted) {
+                try {
+                  const remote = await headObject();
+                  if ((remote?.etag ?? null) === current.etag) {
+                    // Remote ETag is unchanged, so the failed PUT definitely did not commit.
                     verified();
-                    settle(batch, results);
-                    emit({
-                      type: "commit",
-                      etag: latest.etag,
-                      byteLength: uploadedBytes.byteLength,
-                      batchSize: succeeded,
-                      attempts: attempt,
-                      durationMs: Math.max(0, now() - startedAt),
-                    });
-                    return;
-                  }
-                  if (latest) {
-                    replace(snapshot(latest));
-                    verified();
+                    confirmedUncommitted = true;
                   } else {
-                    lastVerifiedAt = 0;
-                    needsVerification = true;
+                    const latest = await getObject();
+                    if (latest && bytesEqual(latest.body, uploadedBytes)) {
+                      // The remote object holds our exact snapshot: promote and resolve cleanly.
+                      promote(uploadedBytes, latest.etag);
+                      verified();
+                      settle(batch, results);
+                      emit({
+                        type: "commit",
+                        etag: latest.etag,
+                        byteLength: uploadedBytes.byteLength,
+                        batchSize: succeeded,
+                        attempts: totalAttempts,
+                        durationMs: Math.max(0, now() - startedAt),
+                      });
+                      return;
+                    }
+                    if (latest) {
+                      replace(snapshot(latest));
+                      verified();
+                    } else {
+                      lastVerifiedAt = 0;
+                      needsVerification = true;
+                    }
+                    finalError = new AmbiguousWriteError(undefined, { cause: error });
                   }
+                } catch {
+                  lastVerifiedAt = 0;
+                  needsVerification = true;
                   finalError = new AmbiguousWriteError(undefined, { cause: error });
                 }
-              } catch {
-                lastVerifiedAt = 0;
-                needsVerification = true;
-                finalError = new AmbiguousWriteError(undefined, { cause: error });
               }
+              if (confirmedUncommitted && error instanceof TransientStoreError) {
+                const nextAttempt = writeRetryAttempts + 1;
+                const delayMs = computeRetryDelay(
+                  writeRetryPolicy,
+                  nextAttempt,
+                  error.retryAfterMs,
+                  startedAt,
+                );
+                if (delayMs !== null) {
+                  writeRetryAttempts = nextAttempt;
+                  await backoffAndCoalesce(delayMs);
+                  continue;
+                }
+                finalError = new TransientStoreError("Puddle write retries exhausted", {
+                  attempts: nextAttempt,
+                  retryAfterMs: error.retryAfterMs,
+                  cause: error,
+                });
+              }
+              counts.rollbacks++;
+              try {
+                replace(openSnapshot(current.bytes, current.etag, current));
+              } finally {
+                settle(batch, results, { error: finalError });
+                emit({ type: "error", operation: "write", error: finalError });
+              }
+              return;
             }
             counts.rollbacks++;
-            try {
-              replace(openSnapshot(current.bytes, current.etag, current));
-            } finally {
-              settle(batch, results, { error: finalError });
-              emit({ type: "error", operation: "write", error: finalError });
+            counts.conflicts++;
+            emit({ type: "conflict", attempt: conflictAttempt, etag: current.etag });
+            needsVerification = true;
+            replace(snapshot(await getObject()));
+            verified();
+            if (conflictAttempt > maxRetries) {
+              throw new ConflictError("Puddle write retries exhausted", {
+                attempts: conflictAttempt,
+                lastEtag: current.etag,
+                cause: error,
+              });
             }
-            return;
-          }
-          counts.rollbacks++;
-          counts.conflicts++;
-          emit({ type: "conflict", attempt, etag: current.etag });
-          needsVerification = true;
-          replace(snapshot(await getObject()));
-          verified();
-          if (attempt > maxRetries) {
-            throw new ConflictError("Puddle write retries exhausted", {
-              attempts: attempt,
-              lastEtag: current.etag,
-              cause: error,
-            });
+            break;
           }
         }
       } finally {
         if (!promoted) closeSnapshot(staging.conn, staging.file);
       }
-      await sleep(random() * Math.min(2 ** (attempt - 1) * retryBaseDelayMs, 2_147_483_647));
+      await sleep(
+        random() * Math.min(2 ** (conflictAttempt - 1) * retryBaseDelayMs, 2_147_483_647),
+      );
     }
   }
 

@@ -80,6 +80,7 @@ const emptyStats: PuddleStats = {
   heads: 0,
   gets: 0,
   conflicts: 0,
+  rateLimits: 0,
   batches: 0,
   rollbacks: 0,
 };
