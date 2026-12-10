@@ -5,6 +5,8 @@ import {
   ConditionalWriteUnsupportedError,
   ConflictError,
   DatabaseTooLargeError,
+  RateLimitError,
+  TransientStoreError,
   createS3ObjectStore,
   verifyStoreConditionalWrites,
 } from "./index.js";
@@ -28,6 +30,10 @@ async function serve() {
   let version = 0;
   let conflictStatus = 412;
   let omitEtag = false;
+  let nextPutResponse:
+    | { status: number; headers?: Record<string, string>; body?: string }
+    | undefined;
+  let failReads = false;
   const server = createServer(async (req, res) => {
     const path = req.url!.split("?")[0];
     const ifMatch = req.headers["if-match"];
@@ -37,6 +43,12 @@ async function serve() {
     if (req.method === "PUT") {
       const buffers: Buffer[] = [];
       for await (const chunk of req) buffers.push(chunk);
+      if (nextPutResponse) {
+        const response = nextPutResponse;
+        nextPutResponse = undefined;
+        res.writeHead(response.status, response.headers).end(response.body);
+        return;
+      }
       if ((ifMatch && current?.etag !== ifMatch) || (ifNoneMatch === "*" && current)) {
         const code = conflictStatus === 412 ? "PreconditionFailed" : "ConditionalRequestConflict";
         res
@@ -50,6 +62,9 @@ async function serve() {
     } else if (req.method === "DELETE") {
       objects.delete(path);
       res.writeHead(204).end();
+    } else if (failReads) {
+      failReads = false;
+      res.writeHead(503, { "retry-after": "1" }).end();
     } else if (current) {
       res
         .writeHead(200, {
@@ -85,12 +100,22 @@ async function serve() {
   return {
     s3,
     requests,
+    failNextRead: () => {
+      failReads = true;
+    },
     objects,
     setConflictStatus: (status: number) => {
       conflictStatus = status;
     },
     omitEtag: () => {
       omitEtag = true;
+    },
+    failNextPut: (response: {
+      status: number;
+      headers?: Record<string, string>;
+      body?: string;
+    }) => {
+      nextPutResponse = response;
     },
   };
 }
@@ -151,4 +176,80 @@ it("rejects oversized GET responses via maxBytes before buffering", async () => 
   cleanup.push(() => store.close?.());
   await store.put("big", new Uint8Array(1024), { ifNoneMatch: "*" });
   await expect(store.get("big", { maxBytes: 128 })).rejects.toBeInstanceOf(DatabaseTooLargeError);
+});
+
+it("maps 429 and 503 SlowDown PUT responses to RateLimitError with Retry-After and retries through open", async () => {
+  const http = await serve();
+  const store = createS3ObjectStore(http.s3);
+  cleanup.push(() => store.close?.());
+
+  http.failNextPut({ status: 429, headers: { "retry-after": "2" } });
+  const err429 = await store
+    .put("db", Uint8Array.of(1), { ifNoneMatch: "*" })
+    .catch((error: unknown) => error);
+  expect(err429).toBeInstanceOf(RateLimitError);
+  expect(err429).toMatchObject({ code: "RATE_LIMIT", retryAfterMs: 2_000 });
+
+  http.failNextPut({
+    status: 503,
+    headers: { "content-type": "application/xml", "retry-after": "1.5" },
+    body: "<Error><Code>SlowDown</Code></Error>",
+  });
+  const errSlowDown = await store
+    .put("db", Uint8Array.of(1), { ifNoneMatch: "*" })
+    .catch((error: unknown) => error);
+  expect(errSlowDown).toBeInstanceOf(RateLimitError);
+  expect(errSlowDown).toMatchObject({ code: "RATE_LIMIT", retryAfterMs: 1_500 });
+
+  http.failNextPut({
+    status: 503,
+    headers: { "content-type": "application/xml", "retry-after": "1" },
+    body: "<Error><Code>ServiceUnavailable</Code></Error>",
+  });
+  const err503 = await store
+    .put("db", Uint8Array.of(1), { ifNoneMatch: "*" })
+    .catch((error: unknown) => error);
+  expect(err503).toBeInstanceOf(TransientStoreError);
+  expect(err503).not.toBeInstanceOf(RateLimitError);
+  expect(err503).toMatchObject({ code: "TRANSIENT_STORE", retryAfterMs: 1_000 });
+
+  const sleeps: number[] = [];
+  const client = await openNode({
+    s3: http.s3,
+    key: "retried",
+    random: () => 0.5,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+  });
+  cleanup.push(client.close);
+  http.failNextPut({ status: 429, headers: { "retry-after": "1" } });
+  await create(client);
+  http.failNextPut({
+    status: 503,
+    headers: { "content-type": "application/xml", "retry-after": "1" },
+    body: "<Error><Code>ServiceUnavailable</Code></Error>",
+  });
+  await insert(client, "after-503");
+  expect(sleeps).toEqual([1_000, 1_000]);
+  expect(client.stats()).toMatchObject({ puts: 4, heads: 1, rateLimits: 1 });
+  await expectRows(client, ["after-503"]);
+});
+
+it("retries a bare S3 503 on HEAD and GET through the client and honors Retry-After", async () => {
+  const { s3, requests, failNextRead } = await serve();
+  const delays: number[] = [];
+  failNextRead();
+  const client = await openNode({
+    s3,
+    key: "db",
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+  });
+  cleanup.push(() => client.close());
+  failNextRead();
+  await expect(client.refresh()).resolves.toMatchObject({ changed: false });
+  expect(delays).toEqual([1_000, 1_000]);
+  expect(requests.map(({ method }) => method)).toEqual(["GET", "GET", "HEAD", "HEAD"]);
 });

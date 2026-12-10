@@ -27,6 +27,7 @@ Writes are serialized by the bucket's compare-and-swap precondition across any n
 - **Deterministic callbacks:** Because conflicting transactions replay, keep `transact()` and `db.transaction()` callbacks deterministic and free of external side effects.
 - **Group commit:** With `groupCommit: true` (default), concurrent writes queued behind an in-flight upload on the same client are batched into one staging commit and one conditional `PUT`.
 - **Ambiguous write outcomes:** If an upload fails with a transport or server error and Puddle cannot confirm whether the bucket committed the snapshot, it throws `AmbiguousWriteError`. Refresh and inspect state before retrying non-idempotent work.
+- **Transient retries:** Puddle retries throttled uploads, confirmed-uncommitted transient upload failures (coalescing queued `groupCommit` writes during backoff), and transient `HEAD`/`GET` failures by default. See [API reference](./api-reference.md) for `writeRetry` and `readRetry` options.
 
 ## Read freshness and multi-client behavior
 

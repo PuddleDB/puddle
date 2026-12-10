@@ -10,7 +10,11 @@ import {
   ConditionalWriteUnsupportedError,
   ConflictError,
   DatabaseTooLargeError,
+  RateLimitError,
+  TransientStoreError,
 } from "./errors.js";
+import { parseRetryAfterMs } from "./retry-after.js";
+import { isTransientStatus, rethrowTransientTransportError } from "./transient-errors.js";
 
 /** Object payload and opaque ETag returned by {@link ObjectStore.get}. */
 export interface StoredObject {
@@ -27,7 +31,12 @@ export interface GetObjectOptions {
 /** Conditional write precondition enforced atomically by {@link ObjectStore.put}. */
 export type PutCondition = { ifMatch: string } | { ifNoneMatch: "*" };
 
-/** Minimal object storage interface for conditional writes. */
+/**
+ * Minimal object storage interface for conditional writes.
+ * Return `null` for missing objects on `head` and `get`; throw `ConflictError` on conditional
+ * `put` mismatches, `RateLimitError` on throttling, and `TransientStoreError` on temporary
+ * server or network failures to opt into Puddle's retry and replay policies.
+ */
 export interface ObjectStore {
   head(key: string): Promise<{ etag: string; size?: number } | null>;
   get(key: string, options?: GetObjectOptions): Promise<StoredObject | null>;
@@ -74,12 +83,35 @@ function matchesError(error: unknown, statuses: number[], names: string[]): bool
   );
 }
 
+function readRetryAfter(error: unknown): number | undefined {
+  const headers = (error as { $response?: { headers?: Record<string, unknown> } } | null)?.$response
+    ?.headers;
+  if (!headers) return undefined;
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() === "retry-after" && typeof value === "string") {
+      return parseRetryAfterMs(value);
+    }
+  }
+  return undefined;
+}
+
 async function readObject<T>(read: () => Promise<T>): Promise<T | null> {
   try {
     return await read();
   } catch (error) {
     if (matchesError(error, [404], ["NoSuchKey", "NotFound"])) return null;
-    throw error;
+    if (matchesError(error, [429], ["TooManyRequests", "SlowDown"])) {
+      throw new RateLimitError(undefined, { cause: error, retryAfterMs: readRetryAfter(error) });
+    }
+    const status = (error as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata
+      ?.httpStatusCode;
+    if (status !== undefined && isTransientStatus(status)) {
+      throw new TransientStoreError(undefined, {
+        cause: error,
+        retryAfterMs: readRetryAfter(error),
+      });
+    }
+    return rethrowTransientTransportError(error);
   }
 }
 
@@ -182,13 +214,11 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): ObjectStore {
     get: (key, options) =>
       readObject(async () => {
         const result = await client.send(new GetObjectCommand(location(key)));
+        const bodyStream = result.Body as Parameters<typeof readBoundedBody>[0] | undefined;
+        if (!result.ETag?.trim()) bodyStream?.destroy?.();
         const etag = requireEtag(result.ETag);
-        if (!result.Body) throw new Error("The S3 response omitted its body");
-        const body = await readBoundedBody(
-          result.Body as Parameters<typeof readBoundedBody>[0],
-          result.ContentLength,
-          options?.maxBytes,
-        );
+        if (!bodyStream) throw new Error("The S3 response omitted its body");
+        const body = await readBoundedBody(bodyStream, result.ContentLength, options?.maxBytes);
         return { body, etag };
       }),
     async put(key, body, condition) {
@@ -205,11 +235,27 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): ObjectStore {
       } catch (error) {
         const attempts =
           (error as { $metadata?: { attempts?: number } } | null)?.$metadata?.attempts ?? 1;
-        if (
-          attempts === 1 &&
-          matchesError(error, [412, 409], ["PreconditionFailed", "ConditionalRequestConflict"])
-        ) {
-          throw new ConflictError(undefined, { cause: error });
+        if (attempts === 1) {
+          if (
+            matchesError(error, [412, 409], ["PreconditionFailed", "ConditionalRequestConflict"])
+          ) {
+            throw new ConflictError(undefined, { cause: error });
+          }
+          if (matchesError(error, [429], ["TooManyRequests", "SlowDown"])) {
+            throw new RateLimitError(undefined, {
+              cause: error,
+              retryAfterMs: readRetryAfter(error),
+            });
+          }
+          const status = (error as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata
+            ?.httpStatusCode;
+          if (status !== undefined && isTransientStatus(status)) {
+            throw new TransientStoreError(undefined, {
+              cause: error,
+              retryAfterMs: readRetryAfter(error),
+            });
+          }
+          return rethrowTransientTransportError(error);
         }
         throw error;
       }

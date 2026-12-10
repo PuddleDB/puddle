@@ -10,6 +10,8 @@ import {
   ConflictError,
   createGcsObjectStore,
   DatabaseTooLargeError,
+  RateLimitError,
+  TransientStoreError,
   verifyStoreConditionalWrites,
 } from "./index.js";
 import { open } from "./node.js";
@@ -328,4 +330,133 @@ test("fetches metadata tokens with the Google header and caches until the refres
     "Bearer metadata-1",
     "Bearer metadata-2",
   ]);
+});
+
+test("maps 429 upload responses to RateLimitError, parses Retry-After, and retries through open", async (t) => {
+  const responses = [
+    { status: 429, headers: { "retry-after": "2" } },
+    { status: 429, headers: { "retry-after": "Wed, 21 Oct 2015 07:28:05 GMT" } },
+    { status: 429, headers: { "retry-after": "not-a-date" } },
+    { status: 429, headers: { "retry-after": "1" } },
+  ];
+  let uploaded = false;
+  const endpoint = await listen(t, (req, res) => {
+    req.resume();
+    if (req.method === "GET") {
+      res.writeHead(404).end();
+      return;
+    }
+    const next = responses.shift();
+    if (next) {
+      res.writeHead(next.status, next.headers).end();
+      return;
+    }
+    uploaded = true;
+    res.writeHead(200).end(JSON.stringify({ generation: "1" }));
+  });
+  const now = Date.parse("Wed, 21 Oct 2015 07:28:00 GMT");
+  const store = createGcsObjectStore({ endpoint, bucket: "test", now: () => now });
+
+  const errDelta = await store
+    .put("db", Uint8Array.of(1), { ifNoneMatch: "*" })
+    .catch((error: unknown) => error);
+  expect(errDelta).toBeInstanceOf(RateLimitError);
+  expect(errDelta).toMatchObject({ code: "RATE_LIMIT", retryAfterMs: 2_000 });
+
+  const errDate = await store
+    .put("db", Uint8Array.of(1), { ifNoneMatch: "*" })
+    .catch((error: unknown) => error);
+  expect(errDate).toBeInstanceOf(RateLimitError);
+  expect(errDate).toMatchObject({ code: "RATE_LIMIT", retryAfterMs: 5_000 });
+
+  const errInvalid = await store
+    .put("db", Uint8Array.of(1), { ifNoneMatch: "*" })
+    .catch((error: unknown) => error);
+  expect(errInvalid).toBeInstanceOf(RateLimitError);
+  expect(errInvalid).toMatchObject({ code: "RATE_LIMIT", retryAfterMs: undefined });
+
+  const sleeps: number[] = [];
+  const client = await open({
+    gcs: { endpoint, bucket: "test", now: () => now },
+    key: "retried",
+    random: () => 0.5,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+  });
+  t.onTestFinished(() => client.close());
+  await create(client);
+  expect(uploaded).toBe(true);
+  expect(sleeps).toEqual([1_000]);
+  expect(client.stats()).toMatchObject({ puts: 2, rateLimits: 1 });
+});
+
+test("maps GCS 503 and socket upload failures to TransientStoreError and reconciles before retrying", async (t) => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(new Response(null, { status: 503, headers: { "retry-after": "1" } }))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockRejectedValueOnce(new TypeError("terminated", { cause: { code: "UND_ERR_SOCKET" } }))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(
+      new Response(JSON.stringify({ generation: "1" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+  const sleeps: number[] = [];
+  const client = await open({
+    gcs: { bucket: "test", endpoint: "https://gcs.example", fetch },
+    key: "db",
+    random: () => 0,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+  });
+  t.onTestFinished(() => client.close());
+  await create(client);
+  expect(sleeps).toEqual([1_000, 500]);
+  expect(client.stats()).toMatchObject({ puts: 3, heads: 2, rateLimits: 0 });
+
+  const store = createGcsObjectStore({
+    bucket: "test",
+    endpoint: "https://gcs.example",
+    fetch: vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 502 })),
+  });
+  await expect(store.put("db", Uint8Array.of(1), { ifNoneMatch: "*" })).rejects.toBeInstanceOf(
+    TransientStoreError,
+  );
+});
+
+test("retries GCS 429, transient HTTP errors, and interrupted download bodies", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 429, headers: { "retry-after": "1" } }))
+    .mockResolvedValueOnce(new Response(null, { status: 502 }))
+    .mockResolvedValueOnce(
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new TypeError("terminated", { cause: { code: "UND_ERR_SOCKET" } }));
+          },
+        }),
+        { headers: { "x-goog-generation": "1" } },
+      ),
+    )
+    .mockResolvedValueOnce(new Response(null, { status: 404 }));
+  const delays: number[] = [];
+  const client = await open({
+    gcs: { bucket: "test", endpoint: "https://gcs.example", fetch },
+    key: "db",
+    random: () => 0,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+  });
+  await client.close();
+  expect(fetch).toHaveBeenCalledTimes(4);
+  expect(delays).toEqual([1_000, 500, 1_000]);
 });

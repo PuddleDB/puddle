@@ -42,6 +42,48 @@ export class ConflictError extends PuddleError {
   }
 }
 
+/**
+ * Thrown when the backing object store rejects a request due to rate limiting (`429` or `503 SlowDown`)
+ * and retries are disabled or exhausted.
+ */
+export class RateLimitError extends PuddleError {
+  readonly attempts?: number;
+  readonly retryAfterMs?: number;
+
+  constructor(
+    message = "The object store rate-limited the request",
+    options?: ErrorOptions & {
+      attempts?: number;
+      retryAfterMs?: number;
+    },
+  ) {
+    super("RATE_LIMIT", message, options);
+    this.attempts = options?.attempts;
+    this.retryAfterMs = options?.retryAfterMs;
+  }
+}
+
+/**
+ * Thrown when the backing object store fails temporarily (`500`/`502`/`503`/`504` or a recognized
+ * network/timeout error) and retries are disabled or exhausted.
+ */
+export class TransientStoreError extends PuddleError {
+  readonly attempts?: number;
+  readonly retryAfterMs?: number;
+
+  constructor(
+    message = "The object store request failed temporarily",
+    options?: ErrorOptions & {
+      attempts?: number;
+      retryAfterMs?: number;
+    },
+  ) {
+    super("TRANSIENT_STORE", message, options);
+    this.attempts = options?.attempts;
+    this.retryAfterMs = options?.retryAfterMs;
+  }
+}
+
 /** Thrown when a downloaded or serialized SQLite snapshot exceeds `maxDatabaseBytes`. */
 export class DatabaseTooLargeError extends PuddleError {
   constructor(

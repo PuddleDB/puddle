@@ -5,8 +5,12 @@ import {
   ConfigurationError,
   ConflictError,
   DatabaseTooLargeError,
+  RateLimitError,
+  TransientStoreError,
 } from "./errors.js";
+import { parseRetryAfterMs } from "./retry-after.js";
 import type { ObjectStore } from "./store.js";
+import { isTransientStatus, rethrowTransientTransportError } from "./transient-errors.js";
 
 const storageEndpoint = "https://storage.googleapis.com";
 const tokenEndpoint = "https://oauth2.googleapis.com/token";
@@ -223,6 +227,7 @@ export function createGcsObjectStore(config: GcsObjectStoreConfig): ObjectStore 
   const base = endpoint.href.replace(/\/+$/, "");
   const prefix = config.prefix?.replace(/\/+$/, "");
   const fetchRequest = config.fetch ?? fetch;
+  const now = config.now ?? Date.now;
   const getToken = createTokenSupplier(config, fetchRequest, base === storageEndpoint);
   const bucketPath = `/storage/v1/b/${encodeURIComponent(config.bucket)}/o`;
   const name = (key: string) => encodeURIComponent(prefix ? `${prefix}/${key}` : key);
@@ -240,52 +245,84 @@ export function createGcsObjectStore(config: GcsObjectStoreConfig): ObjectStore 
     throw new Error(`GCS ${operation} failed with HTTP ${response.status}`);
   }
 
+  async function readObject<T>(
+    operation: string,
+    url: string,
+    decode: (response: Response) => Promise<T>,
+  ): Promise<T | null> {
+    try {
+      const response = await request(url);
+      if (response.status === 200) return await decode(response);
+      await discardBody(response);
+      if (response.status === 404) return null;
+      const message = `GCS ${operation} failed with HTTP ${response.status}`;
+      const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), now());
+      if (response.status === 429) throw new RateLimitError(message, { retryAfterMs });
+      if (isTransientStatus(response.status)) {
+        throw new TransientStoreError(message, { retryAfterMs });
+      }
+      throw new Error(message);
+    } catch (error) {
+      return rethrowTransientTransportError(error);
+    }
+  }
+
   return {
-    async head(key) {
-      const response = await request(`${objectUrl(key)}?fields=generation,size`);
-      if (response.status === 404) {
-        await discardBody(response);
-        return null;
-      }
-      if (response.status !== 200) return unexpected(response, "metadata lookup");
-      const { generation, size } = (await response.json()) as {
-        generation?: unknown;
-        size?: string;
-      };
-      return {
-        etag: requireGeneration(generation),
-        size: size === undefined ? undefined : Number(size),
-      };
-    },
-    async get(key, options) {
-      const response = await request(`${objectUrl(key)}?alt=media`);
-      if (response.status === 404) {
-        await discardBody(response);
-        return null;
-      }
-      if (response.status !== 200) return unexpected(response, "download");
-      const generation = response.headers.get("x-goog-generation");
-      if (!generation?.trim()) await discardBody(response);
-      const etag = requireGeneration(generation);
-      return { body: await readBody(response, options?.maxBytes), etag };
-    },
+    head: (key) =>
+      readObject(
+        "metadata lookup",
+        `${objectUrl(key)}?fields=generation,size`,
+        async (response) => {
+          const { generation, size } = (await response.json()) as {
+            generation?: unknown;
+            size?: string;
+          };
+          return {
+            etag: requireGeneration(generation),
+            size: size === undefined ? undefined : Number(size),
+          };
+        },
+      ),
+    get: (key, options) =>
+      readObject("download", `${objectUrl(key)}?alt=media`, async (response) => {
+        const generation = response.headers.get("x-goog-generation");
+        if (!generation?.trim()) await discardBody(response);
+        const etag = requireGeneration(generation);
+        return { body: await readBody(response, options?.maxBytes), etag };
+      }),
     async put(key, body, condition) {
       const match = "ifNoneMatch" in condition ? "0" : condition.ifMatch;
       if (!match?.trim())
         throw new ConfigurationError("GCS conditional writes require a generation");
       const url = `${base}/upload${bucketPath}?uploadType=media&name=${name(key)}&ifGenerationMatch=${encodeURIComponent(match)}`;
-      const response = await request(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: Buffer.from(body.buffer, body.byteOffset, body.byteLength) as BodyInit,
-      });
-      if (response.status === 412 || response.status === 409) {
-        await discardBody(response);
-        throw new ConflictError();
+      try {
+        const response = await request(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: Buffer.from(body.buffer, body.byteOffset, body.byteLength) as BodyInit,
+        });
+        if (response.status === 412 || response.status === 409) {
+          await discardBody(response);
+          throw new ConflictError();
+        }
+        if (response.status === 429) {
+          const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), now());
+          await discardBody(response);
+          throw new RateLimitError(undefined, { retryAfterMs });
+        }
+        if (isTransientStatus(response.status)) {
+          const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), now());
+          await discardBody(response);
+          throw new TransientStoreError(`GCS upload failed with HTTP ${response.status}`, {
+            retryAfterMs,
+          });
+        }
+        if (response.status !== 200) return unexpected(response, "upload");
+        const { generation } = (await response.json()) as { generation?: unknown };
+        return { etag: requireGeneration(generation) };
+      } catch (error) {
+        return rethrowTransientTransportError(error);
       }
-      if (response.status !== 200) return unexpected(response, "upload");
-      const { generation } = (await response.json()) as { generation?: unknown };
-      return { etag: requireGeneration(generation) };
     },
     async delete(key) {
       const response = await request(objectUrl(key), { method: "DELETE" });

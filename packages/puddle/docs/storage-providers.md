@@ -73,7 +73,7 @@ At the default GCS endpoint (`https://storage.googleapis.com`), Puddle resolves 
 
 ## Custom object stores (`store`)
 
-Supply `store` with any implementation of the `ObjectStore` interface (`head`, `get`, `put`, and optional `delete` and `close`) for custom storage backends or in-memory testing. When you pass `store`, you retain ownership of it and Puddle does not close it when `client.close()` or `bucket.close()` runs.
+Supply `store` with any implementation of the `ObjectStore` interface (`head`, `get`, `put`, and optional `delete` and `close`) for custom storage backends or in-memory testing. Return `null` for missing objects on `head` and `get`; throw `ConflictError` on conditional `PUT` mismatches, `RateLimitError` on throttling, and `TransientStoreError` on temporary server or network failures to opt into Puddle's retry and replay policies. You can also wrap `createS3ObjectStore` or `createGcsObjectStore` to map additional provider-specific errors into these classes; do not retry `put` directly inside a wrapper, because Puddle must reconcile ambiguous outcomes first. When you pass `store`, you retain ownership of it and Puddle does not close it when `client.close()` or `bucket.close()` runs.
 
 ## Bucket-native operations
 
