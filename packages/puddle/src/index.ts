@@ -4,3 +4,5 @@ export * from "./errors.js";
 export * from "./gcs.js";
 export * from "./bucket.js";
 export * from "./store.js";
+
+export * from "./workload.js";
