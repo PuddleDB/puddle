@@ -1,4 +1,4 @@
-import { sign } from "node:crypto";
+import { randomUUID, sign } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import {
   ConditionalWriteUnsupportedError,
@@ -9,7 +9,7 @@ import {
   TransientStoreError,
 } from "./errors.js";
 import { parseRetryAfterMs } from "./retry-after.js";
-import type { ObjectStore } from "./store.js";
+import { parseObjectDate, type ObjectStore } from "./store.js";
 import { isTransientStatus, rethrowTransientTransportError } from "./transient-errors.js";
 
 const storageEndpoint = "https://storage.googleapis.com";
@@ -242,64 +242,117 @@ export function createGcsObjectStore(config: GcsObjectStoreConfig): ObjectStore 
 
   async function unexpected(response: Response, operation: string): Promise<never> {
     await discardBody(response);
-    throw new Error(`GCS ${operation} failed with HTTP ${response.status}`);
+    throw Object.assign(new Error(`GCS ${operation} failed with HTTP ${response.status}`), {
+      status: response.status,
+    });
   }
 
   async function readObject<T>(
     operation: string,
     url: string,
     decode: (response: Response) => Promise<T>,
+    matchGeneration = false,
   ): Promise<T | null> {
     try {
       const response = await request(url);
       if (response.status === 200) return await decode(response);
       await discardBody(response);
-      if (response.status === 404) return null;
+      if (response.status === 404 || (matchGeneration && response.status === 412)) return null;
       const message = `GCS ${operation} failed with HTTP ${response.status}`;
       const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), now());
       if (response.status === 429) throw new RateLimitError(message, { retryAfterMs });
       if (isTransientStatus(response.status)) {
         throw new TransientStoreError(message, { retryAfterMs });
       }
-      throw new Error(message);
+      throw Object.assign(new Error(message), { status: response.status });
     } catch (error) {
       return rethrowTransientTransportError(error);
     }
   }
 
+  async function lookup(key: string, generation?: string) {
+    const match =
+      generation === undefined ? "" : `&ifGenerationMatch=${encodeURIComponent(generation)}`;
+    return readObject(
+      "metadata lookup",
+      `${objectUrl(key)}?fields=generation,size,updated,metadata${match}`,
+      async (response) => {
+        const object = (await response.json()) as {
+          generation?: unknown;
+          size?: string;
+          updated?: string;
+          metadata?: Record<string, string>;
+        };
+        return {
+          etag: requireGeneration(object.generation),
+          size: object.size === undefined ? undefined : Number(object.size),
+          serverDate: parseObjectDate(response.headers.get("date")),
+          lastModified: parseObjectDate(object.updated),
+          metadata: object.metadata,
+        };
+      },
+      generation !== undefined,
+    );
+  }
+
   return {
-    head: (key) =>
-      readObject(
-        "metadata lookup",
-        `${objectUrl(key)}?fields=generation,size`,
-        async (response) => {
-          const { generation, size } = (await response.json()) as {
-            generation?: unknown;
-            size?: string;
-          };
+    versionsEveryPut: true,
+    head: (key) => lookup(key),
+    async get(key, options) {
+      for (;;) {
+        const downloaded = await readObject(
+          "download",
+          `${objectUrl(key)}?alt=media`,
+          async (response) => {
+            const generation = response.headers.get("x-goog-generation");
+            if (!generation?.trim()) await discardBody(response);
+            const etag = requireGeneration(generation);
+            return {
+              body: await readBody(response, options?.maxBytes),
+              etag,
+              serverDate: parseObjectDate(response.headers.get("date")),
+              lastModified: parseObjectDate(response.headers.get("last-modified")),
+            };
+          },
+        );
+        if (!downloaded || options?.includeMetadata === false) return downloaded;
+        const { body, etag } = downloaded;
+        const version = await lookup(key, etag);
+        if (version?.etag === etag) {
           return {
-            etag: requireGeneration(generation),
-            size: size === undefined ? undefined : Number(size),
+            body,
+            etag,
+            serverDate: version.serverDate,
+            lastModified: version.lastModified,
+            metadata: version.metadata,
           };
-        },
-      ),
-    get: (key, options) =>
-      readObject("download", `${objectUrl(key)}?alt=media`, async (response) => {
-        const generation = response.headers.get("x-goog-generation");
-        if (!generation?.trim()) await discardBody(response);
-        const etag = requireGeneration(generation);
-        return { body: await readBody(response, options?.maxBytes), etag };
-      }),
+        }
+      }
+    },
     async put(key, body, condition) {
       const match = "ifNoneMatch" in condition ? "0" : condition.ifMatch;
       if (!match?.trim())
         throw new ConfigurationError("GCS conditional writes require a generation");
-      const url = `${base}/upload${bucketPath}?uploadType=media&name=${name(key)}&ifGenerationMatch=${encodeURIComponent(match)}`;
+      const content = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+      const boundary = condition.metadata === undefined ? undefined : randomUUID();
+      const contentType = boundary
+        ? `multipart/related; boundary=${boundary}`
+        : "application/octet-stream";
+      const payload = boundary
+        ? Buffer.concat([
+            Buffer.from(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`),
+            Buffer.from(JSON.stringify({ metadata: condition.metadata })),
+            Buffer.from(`\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`),
+            content,
+            Buffer.from(`\r\n--${boundary}--\r\n`),
+          ])
+        : content;
+      const url = `${base}/upload${bucketPath}?uploadType=${boundary ? "multipart" : "media"}&name=${name(key)}&ifGenerationMatch=${encodeURIComponent(match)}`;
       try {
         const response = await request(url, {
           method: "POST",
-          headers: { "Content-Type": "application/octet-stream" },
-          body: Buffer.from(body.buffer, body.byteOffset, body.byteLength) as BodyInit,
+          headers: { "Content-Type": contentType },
+          body: payload as BodyInit,
         });
         if (response.status === 412 || response.status === 409) {
           await discardBody(response);

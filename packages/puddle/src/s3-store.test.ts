@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { afterEach, expect, it } from "vitest";
@@ -19,14 +20,15 @@ afterEach(async () => {
   cleanup.length = 0;
 });
 
-async function serve() {
+async function serve(bodyEtags = false) {
   const requests: Array<{
     method?: string;
     path?: string;
     ifMatch?: string;
     ifNoneMatch?: string;
   }> = [];
-  const objects = new Map<string, { body: Buffer; etag: string }>();
+  const objects = new Map<string, { body: Buffer; etag: string; lease?: string }>();
+  const lastModified = new Date("2026-01-01T00:00:00Z");
   let version = 0;
   let conflictStatus = 412;
   let omitEtag = false;
@@ -56,8 +58,10 @@ async function serve() {
           .end(`<Error><Code>${code}</Code></Error>`);
         return;
       }
-      const etag = `"${++version}"`;
-      objects.set(path, { etag, body: Buffer.concat(buffers) });
+      const body = Buffer.concat(buffers);
+      const etag = `"${bodyEtags ? createHash("md5").update(body).digest("hex") : ++version}"`;
+      const lease = req.headers["x-amz-meta-puddle-lease"] as string | undefined;
+      objects.set(path, { etag, body, lease });
       res.writeHead(200, omitEtag ? {} : { etag }).end();
     } else if (req.method === "DELETE") {
       objects.delete(path);
@@ -70,6 +74,9 @@ async function serve() {
         .writeHead(200, {
           ...(omitEtag ? {} : { etag: current.etag }),
           "content-length": current.body.length,
+          "last-modified": lastModified.toUTCString(),
+          date: lastModified.toUTCString(),
+          ...(current.lease && { "x-amz-meta-puddle-lease": current.lease }),
         })
         .end(req.method === "HEAD" ? undefined : current.body);
     } else {
@@ -104,6 +111,7 @@ async function serve() {
       failReads = true;
     },
     objects,
+    lastModified,
     setConflictStatus: (status: number) => {
       conflictStatus = status;
     },
@@ -252,4 +260,46 @@ it("retries a bare S3 503 on HEAD and GET through the client and honors Retry-Af
   await expect(client.refresh()).resolves.toMatchObject({ changed: false });
   expect(delays).toEqual([1_000, 1_000]);
   expect(requests.map(({ method }) => method)).toEqual(["GET", "GET", "HEAD", "HEAD"]);
+});
+
+it("fences byte-identical S3 lease acquisition and release with standard SQLite counters", async () => {
+  const http = await serve(true);
+  const store = createS3ObjectStore(http.s3);
+  cleanup.push(() => store.close?.());
+  const original = await openNode({ s3: http.s3, key: "db" });
+  cleanup.push(original.close);
+  await create(original);
+  const before = (await store.get("db"))!;
+  const writer = await openNode({ s3: http.s3, key: "db", deferredWrites: {} });
+  cleanup.push(writer.close);
+  await writer.exec("UPDATE entries SET value = value WHERE 0");
+  const acquired = (await store.get("db"))!;
+  expect(acquired.etag).not.toBe(before.etag);
+  expect(acquired).toMatchObject({
+    metadata: { "puddle-lease": expect.stringMatching(/:30000$/) },
+    serverDate: http.lastModified,
+    lastModified: http.lastModified,
+  });
+  expect(await store.head("db")).toMatchObject({
+    metadata: acquired.metadata,
+    serverDate: acquired.serverDate,
+  });
+  await expect(store.put("db", before.body, { ifMatch: before.etag })).rejects.toBeInstanceOf(
+    ConflictError,
+  );
+  await writer.close();
+  const released = (await store.get("db"))!;
+  expect(released.metadata?.["puddle-lease"]).toBeUndefined();
+  expect(released.etag).not.toBe(acquired.etag);
+  for (const offset of [24, 92]) {
+    const counter = (bytes: Uint8Array) =>
+      new DataView(bytes.buffer, bytes.byteOffset).getUint32(offset);
+    expect(counter(acquired.body)).toBe(counter(before.body) + 1);
+    expect(counter(released.body)).toBe(counter(acquired.body) + 1);
+  }
+  expect(released.body.byteLength).toBe(before.body.byteLength);
+  expect(http.objects.size).toBe(1);
+  const reopened = await openNode({ s3: http.s3, key: "db" });
+  cleanup.push(reopened.close);
+  expect(await reopened.get("PRAGMA integrity_check")).toEqual({ integrity_check: "ok" });
 });

@@ -43,34 +43,53 @@ async function listen(
 }
 
 async function mockGcs(t: TestContext, conflictStatus = 412) {
-  const objects = new Map<string, { generation: string; body: Buffer }>();
+  const objects = new Map<
+    string,
+    { generation: string; body: Buffer; metadata?: Record<string, string> }
+  >();
+  const updated = "2026-01-01T00:00:00.125Z";
+  const serverDate = new Date("2026-01-01T00:00:01Z");
   let generation = 9_007_199_254_740_992n;
   const stats = { conflicts: 0, uploads: 0 };
   const prefix = "/storage/v1/b/test%20bucket/o";
   const endpoint = await listen(t, async (req, res) => {
     const url = new URL(req.url!, "http://localhost");
+    res.setHeader("Date", serverDate.toUTCString());
     if (req.method === "POST" && url.pathname === `/upload${prefix}`) {
       stats.uploads++;
       const match = url.searchParams.get("ifGenerationMatch");
       const name = url.searchParams.get("name");
+      const multipart = url.searchParams.get("uploadType") === "multipart";
+      const contentType = req.headers["content-type"];
+      const boundary = /^multipart\/related; boundary=(.+)$/.exec(contentType ?? "")?.[1];
       if (
-        url.searchParams.get("uploadType") !== "media" ||
+        (multipart
+          ? !boundary
+          : url.searchParams.get("uploadType") !== "media" ||
+            contentType !== "application/octet-stream") ||
         !name ||
         !match ||
-        !/^\d+$/.test(match) ||
-        req.headers["content-type"] !== "application/octet-stream"
+        !/^\d+$/.test(match)
       ) {
         res.writeHead(400).end();
         return;
       }
-      const body = await readRequest(req);
+      let body = await readRequest(req);
+      let metadata: Record<string, string> | undefined;
+      if (multipart) {
+        const firstContent = body.indexOf("\r\n\r\n") + 4;
+        const secondPart = body.indexOf(`\r\n--${boundary}\r\n`, firstContent);
+        metadata = JSON.parse(body.subarray(firstContent, secondPart).toString()).metadata;
+        const secondContent = body.indexOf("\r\n\r\n", secondPart) + 4;
+        body = body.subarray(secondContent, body.indexOf(`\r\n--${boundary}--\r\n`, secondContent));
+      }
       const existing = objects.get(name);
       if (match !== (existing?.generation ?? "0")) {
         stats.conflicts++;
         res.writeHead(conflictStatus).end();
         return;
       }
-      const entry = { generation: String(++generation), body };
+      const entry = { generation: String(++generation), body, metadata };
       objects.set(name, entry);
       res.end(JSON.stringify({ generation: entry.generation }));
       return;
@@ -93,17 +112,37 @@ async function mockGcs(t: TestContext, conflictStatus = 412) {
           "content-length": entry.body.length,
         })
         .end(entry.body);
-    } else if (req.method === "GET" && url.searchParams.get("fields") === "generation,size") {
-      res.end(JSON.stringify({ generation: entry.generation, size: String(entry.body.length) }));
+    } else if (
+      req.method === "GET" &&
+      url.searchParams.get("fields") === "generation,size,updated,metadata"
+    ) {
+      const generation = url.searchParams.get("ifGenerationMatch");
+      if (generation && generation !== entry.generation) {
+        res.writeHead(412).end();
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          generation: entry.generation,
+          size: String(entry.body.length),
+          updated,
+          metadata: entry.metadata,
+        }),
+      );
     } else {
       res.writeHead(400).end();
     }
   });
-  return { config: { bucket: "test bucket", endpoint, prefix: "snapshots///" }, objects, stats };
+  return {
+    config: { bucket: "test bucket", endpoint, prefix: "snapshots///" },
+    objects,
+    stats,
+    dates: { serverDate, lastModified: new Date(updated) },
+  };
 }
 
 test("GCS object operations preserve exact generations, encode keys, and enforce CAS", async (t) => {
-  const { config, objects, stats } = await mockGcs(t);
+  const { config, objects, stats, dates } = await mockGcs(t);
   const store = createGcsObjectStore(config);
   const key = "folder/ä +?%.db";
   expect(await store.head(key)).toBeNull();
@@ -111,15 +150,19 @@ test("GCS object operations preserve exact generations, encode keys, and enforce
   const body = Uint8Array.of(1, 2, 3);
   const created = await store.put(key, body, { ifNoneMatch: "*" });
   expect(created.etag).toBe("9007199254740993");
-  expect(await store.head(key)).toEqual({ ...created, size: 3 });
-  expect(await store.get(key, { maxBytes: 3 })).toEqual({ ...created, body: Buffer.from(body) });
+  expect(await store.head(key)).toEqual({ ...created, size: 3, ...dates });
+  expect(await store.get(key, { maxBytes: 3 })).toEqual({
+    ...created,
+    body: Buffer.from(body),
+    ...dates,
+  });
   await expect(store.put(key, body, { ifNoneMatch: "*" })).rejects.toBeInstanceOf(ConflictError);
   await expect(store.put(key, body, { ifMatch: " " })).rejects.toBeInstanceOf(ConfigurationError);
   const updated = await store.put(key, Uint8Array.of(4), { ifMatch: created.etag });
   await expect(store.put(key, body, { ifMatch: created.etag })).rejects.toBeInstanceOf(
     ConflictError,
   );
-  expect(await store.head(key)).toEqual({ ...updated, size: 1 });
+  expect(await store.head(key)).toEqual({ ...updated, size: 1, ...dates });
   expect(stats.uploads).toBe(4);
   await verifyStoreConditionalWrites(store, "probe");
   expect([...objects.keys()]).toEqual([`snapshots/${key}`]);
@@ -459,4 +502,28 @@ test("retries GCS 429, transient HTTP errors, and interrupted download bodies", 
   await client.close();
   expect(fetch).toHaveBeenCalledTimes(4);
   expect(delays).toEqual([1_000, 500, 1_000]);
+});
+
+test("GCS uploads and clears lease metadata atomically on the same object", async (t) => {
+  const { config, objects, dates } = await mockGcs(t);
+  const store = createGcsObjectStore(config);
+  const writer = await open({ gcs: config, key: "db", deferredWrites: { flushIntervalMs: null } });
+  await create(writer);
+  const held = await store.head("db");
+  expect(held).toMatchObject({
+    ...dates,
+    metadata: { "puddle-lease": expect.stringMatching(/:30000$/) },
+  });
+  expect(await store.get("db")).toMatchObject({
+    ...dates,
+    etag: held!.etag,
+    metadata: held!.metadata,
+  });
+  const reader = await open({ gcs: config, key: "db", deferredWrites: {} });
+  expect(reader.stats().leaseState).toBe("provisional");
+  await writer.close();
+  expect(await store.head("db")).toMatchObject({ metadata: {} });
+  expect((await store.head("db"))?.etag).not.toEqual(held?.etag);
+  expect(objects.size).toBe(1);
+  await reader.close();
 });

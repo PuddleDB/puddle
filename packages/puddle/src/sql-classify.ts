@@ -1,3 +1,5 @@
+import { ConfigurationError } from "./errors.js";
+
 const mutatingPragmas = new Set([
   "incremental_vacuum",
   "optimize",
@@ -40,4 +42,14 @@ export function isReadOnlySql(sql: string): boolean {
     );
   }
   return ["SELECT", "EXPLAIN", "VALUES"].includes(command);
+}
+
+export function rejectReadOnly(): never {
+  throw new ConfigurationError(
+    "This client is read-only. Open a writable client to execute mutations.",
+  );
+}
+
+export function assertReadOnlySql(sql: string): void {
+  if (!isReadOnlySql(sql)) rejectReadOnly();
 }

@@ -2,6 +2,7 @@ import { openPuddle, type PuddleClient, type PuddleOptions, type PuddleStats } f
 import type { LocalSqliteConnection } from "./engine.js";
 import { ConfigurationError, DatabaseClosedError } from "./errors.js";
 import { createGcsObjectStore } from "./gcs.js";
+import { assertReadOnlySql, rejectReadOnly } from "./sql-classify.js";
 import { createS3ObjectStore } from "./store.js";
 
 type Without<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -71,6 +72,7 @@ function validateKey(key: string) {
 }
 
 const emptyStats: PuddleStats = {
+  leaseState: "none",
   etag: null,
   byteLength: 0,
   lastVerifiedAt: 0,
@@ -254,7 +256,10 @@ export function createPuddleBucket(options: PuddleBucketOptions): PuddleBucket {
 
   const bucket: PuddleBucket = {
     read: (key, fn) => lease(key, (client) => client.read(fn)),
-    transact: (key, fn) => lease(key, (client) => client.transact(fn)),
+    transact(key, fn) {
+      if (clientOptions.readOnly) rejectReadOnly();
+      return lease(key, (client) => client.transact(fn));
+    },
     refresh: (key) => lease(key, (client) => client.refresh()),
     lease,
     client(key) {
@@ -266,16 +271,28 @@ export function createPuddleBucket(options: PuddleBucketOptions): PuddleBucket {
       }
       return {
         read: (fn) => withHandleLease((client) => client.read(fn)),
-        transact: (fn) => withHandleLease((client) => client.transact(fn)),
+        transact(fn) {
+          if (clientOptions.readOnly) rejectReadOnly();
+          return withHandleLease((client) => client.transact(fn));
+        },
         all<T = Record<string, unknown>>(sql: string, params?: unknown[]) {
+          if (clientOptions.readOnly) assertReadOnlySql(sql);
           return withHandleLease((client) => client.all<T>(sql, params));
         },
         get<T = Record<string, unknown>>(sql: string, params?: unknown[]) {
+          if (clientOptions.readOnly) assertReadOnlySql(sql);
           return withHandleLease((client) => client.get<T>(sql, params));
         },
-        run: (sql, params) => withHandleLease((client) => client.run(sql, params)),
-        exec: (sql) => withHandleLease((client) => client.exec(sql)),
+        run(sql, params) {
+          if (clientOptions.readOnly) rejectReadOnly();
+          return withHandleLease((client) => client.run(sql, params));
+        },
+        exec(sql) {
+          if (clientOptions.readOnly) rejectReadOnly();
+          return withHandleLease((client) => client.exec(sql));
+        },
         refresh: () => withHandleLease((client) => client.refresh()),
+        flush: () => withHandleLease((client) => client.flush()),
         stats() {
           const entry = entries.get(key);
           return (!closed && !entry?.closing && entry?.client?.stats()) || { ...emptyStats };
