@@ -1,5 +1,12 @@
 # @puddledb/puddle
 
+## 0.4.0
+
+### Minor Changes
+
+- b7a1915: Added opt-in `deferredWrites` with single-object metadata leases (`puddle-lease`), `readOnly: true` clients, explicit `client.flush()`, and `stats().leaseState` (`"none" | "provisional" | "dormant" | "active" | "poisoned" | "closed"`). In `deferredWrites` mode, writes commit locally after acquiring the object-metadata lease and consolidate into periodic or explicit conditional `PUT`s, `close()` flushes buffered writes and clears live lease metadata, and fencing failures throw `LeaseHeldError` or poison the client with `LeaseLostError`.
+- 4f830ee: Added `singleWriter()`, `cachedReads()`, and `readOnly()` workload preset builders across `@puddledb/puddle`, `@puddledb/puddle/node`, `@puddledb/puddle/bun`, and `@puddledb/puddle/better-sqlite3`, along with preset selection, rolling-deploy (`SIGTERM` and `/readyz`), and lease documentation. Each helper returns an inspectable options slice that spreads into `open()`, `openPuddle()`, `drizzle()`, `createBucket()`, and `createPuddleBucket()`, preserving nested lease defaults on partial `singleWriter()` overrides.
+
 ## 0.3.0
 
 ### Minor Changes
