@@ -9,14 +9,24 @@ Use `createBucket` to address multiple databases from the same code through a sh
 Import `createBucket` from your runtime entry point (`@puddledb/puddle/node`, `@puddledb/puddle/bun`, or `@puddledb/puddle/better-sqlite3`). New databases are created on first write with no provisioning step, and idle databases stay in object storage while their local handles are evicted from memory automatically.
 
 ```ts
-import { createBucket } from "@puddledb/puddle/node";
+import { createBucket, cachedReads, singleWriter, readOnly } from "@puddledb/puddle/node";
 
 const bucket = createBucket({
   s3: { bucket: "my-chats", region: "us-east-1" },
+  // Puddle uses safe consistency defaults (immediate writes + fresh check on each read)
+  // to ensure correctness in all workloads, but it can have poor performance.
+  //
+  // Select from or customise a preset that matches your routing
+  // to opt-in to better performance with trade-offs
+  // ...cachedReads(),  // multi-instance reads and writes with 15s stale read cache
+  // ...singleWriter(), // single owner per database, less durability on hard process crash
+  // ...readOnly(),     // rejects all writes; optionally cache reads to reduce bucket operations
 });
 ```
 
 If you import from `@puddledb/puddle` directly instead of a runtime entry point, call `createPuddleBucket({ ...options, engine })` and supply the SQLite engine explicitly.
+
+See [Workload presets for sharded buckets](#workload-presets-for-sharded-buckets) for routing tradeoffs.
 
 ## Choose how to access a database
 
@@ -30,12 +40,22 @@ A `PuddleBucket` offers three ways to work with a database. Pick the one that ma
 
 If your service only uses a single database (or a fixed handful) and you prefer to open and close clients manually instead of using an LRU cache, call `open()` directly as shown in [Getting started](./getting-started.md).
 
-### Read consistency across sharded databases
+### Workload presets for sharded buckets
 
-Because `createBucket` forwards `maxStalenessMs` and `readMode` to every opened database, match those options to how requests route to your workers:
+Because `createBucket` forwards client options to every opened database, match a preset to how requests route to your workers (or skip presets and pass client options directly from the [API reference](./api-reference.md#client-options)):
 
-- **Single client per database:** If your routing guarantees that one process owns a database at a time, set `maxStalenessMs: Infinity` so reads run purely in-process with zero `HEAD` checks.
-- **Multiple clients per database:** Keep the default (`maxStalenessMs: 0`) so writes from any client appear immediately, or configure a freshness window and call `client.refresh()` inside `bucket.lease` when a specific workflow requires the latest snapshot.
+- **Multiple workers sharing databases (default or `...cachedReads()`):** Keep the default (`maxStalenessMs: 0`) so writes from any worker appear immediately, or spread `...cachedReads()` when a 15-second staleness window is acceptable. Call `client.refresh()` inside `bucket.lease` when a specific workflow requires the latest snapshot.
+- **Single active owner per database (`...singleWriter()`):** Spread `...singleWriter()` into `createBucket` when routing assigns one worker per database at a time. It enables `<1 ms` local commits, zero-network local reads, and per-object metadata leases (`puddle-lease`), flushing consolidated snapshots every second (`flushIntervalMs: 1_000`). A competing worker fails with `LeaseHeldError` after `acquireTimeoutMs` instead of overwriting buffered writes. Call `bucket.evict(key)` or `bucket.close()` to drain pending writes and release leases cleanly; an ungraceful crash (`SIGKILL` or OOM) can lose writes buffered since the last completed flush.
+- **Read-only workers (`...readOnly()`):** Spread `...readOnly()` (with optional `maxStalenessMs` and `readMode`) for reader fleets or admin views that must reject mutations synchronously.
+
+```ts
+import { createBucket, singleWriter } from "@puddledb/puddle/node";
+
+const agentBucket = createBucket({
+  s3: { bucket: "my-agents", region: "us-east-1" },
+  ...singleWriter(),
+});
+```
 
 ## Quick reads and writes (`bucket.read` and `bucket.transact`)
 
@@ -158,7 +178,7 @@ Key properties of this pattern:
 
 When either limit is exceeded, the bucket evicts the least recently used idle clients first. Active leases can temporarily exceed either limit. With a finite `maxTotalBytes`, a single snapshot larger than `maxTotalBytes` is allowed while leased and evicted once idle. The per-database `maxDatabaseBytes` limit still applies to individual downloads and uploads.
 
-Client options such as `disk`, `maxStalenessMs`, `readMode`, `initConnection`, `maxDatabaseBytes`, and `onEvent` are forwarded to every database opened by the bucket.
+Client options such as `disk`, `readOnly`, `deferredWrites`, `maxStalenessMs`, `readMode`, `writeRetry`, `readRetry`, `initConnection`, `maxDatabaseBytes`, and `onEvent` are forwarded to every database opened by the bucket.
 
 ## Observe, evict, and shut down
 

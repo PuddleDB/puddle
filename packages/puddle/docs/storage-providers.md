@@ -75,6 +75,14 @@ At the default GCS endpoint (`https://storage.googleapis.com`), Puddle resolves 
 
 Supply `store` with any implementation of the `ObjectStore` interface (`head`, `get`, `put`, and optional `delete` and `close`) for custom storage backends or in-memory testing. Return `null` for missing objects on `head` and `get`; throw `ConflictError` on conditional `PUT` mismatches, `RateLimitError` on throttling, and `TransientStoreError` on temporary server or network failures to opt into Puddle's retry and replay policies. You can also wrap `createS3ObjectStore` or `createGcsObjectStore` to map additional provider-specific errors into these classes; do not retry `put` directly inside a wrapper, because Puddle must reconcile ambiguous outcomes first. When you pass `store`, you retain ownership of it and Puddle does not close it when `client.close()` or `bucket.close()` runs.
 
+## Single-object metadata leases (`singleWriter()`)
+
+When using `singleWriter()`, Puddle coordinates single-writer ownership directly on the `.db` object with zero extra lock files or internal SQLite tables:
+
+- **S3 and Cloudflare R2:** Stores the lease in `x-amz-meta-puddle-lease` custom object metadata on each conditional `PUT`.
+- **Google Cloud Storage:** Uses atomic `uploadType=multipart` conditional uploads (`ifGenerationMatch`) so snapshot bytes and `metadata` commit in one request.
+- **Custom stores:** Return `serverDate`, `lastModified`, and `metadata` from `head` and `get` and persist `metadata` on conditional `put` to support leases, or pass `singleWriter({ lease: false })` if your own infrastructure enforces exclusive ownership.
+
 ## Bucket-native operations
 
 Because every committed snapshot is a plain SQLite 3 file in your bucket, standard bucket features work directly on your databases:
