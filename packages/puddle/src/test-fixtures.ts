@@ -20,6 +20,7 @@ export class MemoryStore implements ObjectStore {
   puts: PutCondition[] = [];
   heads = 0;
   version = 0;
+  serverTime = 100_000;
   beforeHead?: () => Promise<void>;
   afterGet?: () => Promise<void>;
   beforePut?: () => void | Promise<void>;
@@ -31,13 +32,17 @@ export class MemoryStore implements ObjectStore {
     this.heads++;
     await this.beforeHead?.();
     const object = this.objects.get(key);
-    return object ? { etag: object.etag, size: object.body.length } : null;
+    if (!object) return null;
+    const { body, ...version } = object;
+    return { ...version, size: body.length, serverDate: new Date(this.serverTime) };
   }
 
   async get(key: string) {
     const object = this.objects.get(key);
     await this.afterGet?.();
-    return object ? { ...object, body: object.body.slice() } : null;
+    return object
+      ? { ...object, body: object.body.slice(), serverDate: new Date(this.serverTime) }
+      : null;
   }
 
   async put(key: string, body: Uint8Array, condition: PutCondition) {
@@ -53,7 +58,12 @@ export class MemoryStore implements ObjectStore {
       throw new ConflictError("Conditional write failed", { cause: this.conflictStatus });
     }
     const etag = `"${++this.version}"`;
-    this.objects.set(key, { body: body.slice(), etag });
+    this.objects.set(key, {
+      body: body.slice(),
+      etag,
+      lastModified: new Date(this.serverTime),
+      metadata: condition.metadata,
+    });
     this.afterPut?.();
     return { etag };
   }
@@ -63,9 +73,11 @@ export class MemoryStore implements ObjectStore {
   }
 }
 
+type FixtureOptions<T> = T extends unknown ? Omit<T, "store" | "s3" | "gcs" | "key"> : never;
+
 export function open(
   store: MemoryStore,
-  options: Partial<Omit<Parameters<typeof openNode>[0], "store" | "s3" | "gcs">> = {},
+  options: FixtureOptions<Extract<Parameters<typeof openNode>[0], { store: ObjectStore }>> = {},
 ) {
   return openNode({
     store,

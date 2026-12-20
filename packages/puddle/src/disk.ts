@@ -50,6 +50,10 @@ export class DiskSnapshot {
     }
   }
 
+  readImage(): Uint8Array {
+    return readFileSync(this.image);
+  }
+
   remove() {
     rmSync(this.directory, { recursive: true, force: true });
   }

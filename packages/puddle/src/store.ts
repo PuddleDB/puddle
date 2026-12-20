@@ -17,19 +17,35 @@ import { parseRetryAfterMs } from "./retry-after.js";
 import { isTransientStatus, rethrowTransientTransportError } from "./transient-errors.js";
 
 /** Object payload and opaque ETag returned by {@link ObjectStore.get}. */
-export interface StoredObject {
-  body: Uint8Array;
+export interface ObjectVersion {
   etag: string;
+  serverDate?: Date;
+  lastModified?: Date;
+  metadata?: Record<string, string>;
+}
+
+export interface StoredObject extends ObjectVersion {
+  body: Uint8Array;
+}
+
+export function parseObjectDate(value: string | null | undefined): Date | undefined {
+  if (!value) return undefined;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? undefined : date;
 }
 
 /** Optional constraints passed to {@link ObjectStore.get}. */
 export interface GetObjectOptions {
   /** Reject objects larger than this byte limit. Omit it or use `Infinity` for an uncapped read. */
   maxBytes?: number;
+  /** Set to false to skip a separate metadata lookup on stores that require one. */
+  includeMetadata?: boolean;
 }
 
 /** Conditional write precondition enforced atomically by {@link ObjectStore.put}. */
-export type PutCondition = { ifMatch: string } | { ifNoneMatch: "*" };
+export type PutCondition = ({ ifMatch: string } | { ifNoneMatch: "*" }) & {
+  metadata?: Record<string, string>;
+};
 
 /**
  * Minimal object storage interface for conditional writes.
@@ -38,7 +54,9 @@ export type PutCondition = { ifMatch: string } | { ifNoneMatch: "*" };
  * server or network failures to opt into Puddle's retry and replay policies.
  */
 export interface ObjectStore {
-  head(key: string): Promise<{ etag: string; size?: number } | null>;
+  /** True if every replacement yields a new version even when its bytes are identical. */
+  readonly versionsEveryPut?: boolean;
+  head(key: string): Promise<(ObjectVersion & { size?: number }) | null>;
   get(key: string, options?: GetObjectOptions): Promise<StoredObject | null>;
   put(key: string, body: Uint8Array, condition: PutCondition): Promise<{ etag: string }>;
   delete?(key: string): Promise<void>;
@@ -205,21 +223,57 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): ObjectStore {
     Key: prefix ? `${prefix.replace(/\/+$/, "")}/${key}` : key,
   });
 
+  async function readVersion(command: HeadObjectCommand | GetObjectCommand) {
+    let serverDate: Date | undefined;
+    const captureDate =
+      <Args, Result extends { response: unknown }>(next: (args: Args) => Promise<Result>) =>
+      async (args: Args) => {
+        const result = await next(args);
+        const response = result.response as { headers?: Record<string, string> };
+        serverDate = parseObjectDate(response?.headers?.date);
+        return result;
+      };
+    const middleware = { step: "deserialize", name: "puddleServerDate" } as const;
+    const send = async () => {
+      if (command instanceof GetObjectCommand) {
+        command.middlewareStack.add(captureDate, middleware);
+        return client.send(command);
+      }
+      command.middlewareStack.add(captureDate, middleware);
+      return client.send(command);
+    };
+    const result = await send();
+    if (!result.ETag?.trim() && "Body" in result) {
+      (result.Body as Parameters<typeof readBoundedBody>[0] | undefined)?.destroy?.();
+    }
+    return {
+      result,
+      version: {
+        etag: requireEtag(result.ETag),
+        serverDate,
+        lastModified: result.LastModified,
+        metadata: result.Metadata,
+      },
+    };
+  }
+
   return {
     head: (key) =>
       readObject(async () => {
-        const result = await client.send(new HeadObjectCommand(location(key)));
-        return { etag: requireEtag(result.ETag), size: result.ContentLength };
+        const { result, version } = await readVersion(new HeadObjectCommand(location(key)));
+        return { ...version, size: result.ContentLength };
       }),
     get: (key, options) =>
       readObject(async () => {
-        const result = await client.send(new GetObjectCommand(location(key)));
-        const bodyStream = result.Body as Parameters<typeof readBoundedBody>[0] | undefined;
-        if (!result.ETag?.trim()) bodyStream?.destroy?.();
-        const etag = requireEtag(result.ETag);
-        if (!bodyStream) throw new Error("The S3 response omitted its body");
-        const body = await readBoundedBody(bodyStream, result.ContentLength, options?.maxBytes);
-        return { body, etag };
+        const { result, version } = await readVersion(new GetObjectCommand(location(key)));
+        if (!("Body" in result) || !result.Body)
+          throw new Error("The S3 response omitted its body");
+        const body = await readBoundedBody(
+          result.Body as Parameters<typeof readBoundedBody>[0],
+          result.ContentLength,
+          options?.maxBytes,
+        );
+        return { body, ...version };
       }),
     async put(key, body, condition) {
       try {
@@ -227,6 +281,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): ObjectStore {
           new PutObjectCommand({
             ...location(key),
             Body: body,
+            Metadata: condition.metadata,
             IfMatch: "ifMatch" in condition ? condition.ifMatch : undefined,
             IfNoneMatch: "ifNoneMatch" in condition ? condition.ifNoneMatch : undefined,
           }),

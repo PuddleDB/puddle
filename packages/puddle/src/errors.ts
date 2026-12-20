@@ -124,3 +124,36 @@ export class AmbiguousWriteError extends PuddleError {
     super("AMBIGUOUS_WRITE", message, options);
   }
 }
+
+/** The database remained leased by another writer through the acquisition timeout. */
+export class LeaseHeldError extends PuddleError {
+  constructor(
+    public readonly holderId: string,
+    public readonly waitMs: number,
+  ) {
+    super(
+      "LEASE_HELD",
+      `Writer ${holderId} still holds the database lease after ${Math.round(waitMs)} ms. Verify single-writer ownership and call client.close() on SIGTERM. If graceful drain takes longer than the acquisition timeout, raise acquireTimeoutMs.`,
+    );
+  }
+}
+
+export type LeaseLossCause = "selfFence" | "remoteConflict";
+
+/** The client can no longer safely persist its buffered writes. */
+export class LeaseLostError extends PuddleError {
+  constructor(
+    public readonly cause: LeaseLossCause,
+    options?: ErrorOptions,
+  ) {
+    const reason =
+      cause === "selfFence"
+        ? "The client exceeded its local monotonic lease safety window."
+        : "The object store rejected the conditional write with a 412/409 conflict. Another writer may have taken over.";
+    super(
+      "LEASE_LOST",
+      `${reason} This client is permanently poisoned. Reopen the database and reconcile any unflushed writes before retrying.`,
+      options,
+    );
+  }
+}

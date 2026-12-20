@@ -75,3 +75,5 @@ export async function drizzle<TSchema extends Record<string, unknown> = Record<s
   const client = await open(options);
   return { db: wrap(client, config), client, close: client.close };
 }
+
+export { ConfigurationError, LeaseHeldError, LeaseLostError } from "./errors.js";
